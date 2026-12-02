@@ -26,6 +26,14 @@ class Settings(BaseSettings):
     database_url: str | None = None
     redis_url: str | None = None
 
+    # Database connection pool (SQLAlchemy QueuePool).
+    db_pool_size: int = 5
+    db_max_overflow: int = 10
+    db_pool_timeout: int = 30
+    db_pool_recycle: int = 1800
+    db_connect_timeout: int = 10
+    db_echo: bool = False
+
 
 @lru_cache
 def get_settings() -> Settings:

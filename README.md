@@ -7,7 +7,8 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 1, project foundation. Only the skeleton, configuration and a minimal API exist.
+> **Status:** Day 2, database foundation. Project skeleton, minimal API, PostgreSQL/Redis
+> services, initial schema and migrations exist. Scanning and workflows are not implemented yet.
 
 ## 2. Main objective
 
@@ -83,11 +84,11 @@ Runs **inside the client's environment**.
 | Package mgmt   | uv                                                          |
 | API            | FastAPI, Uvicorn                                            |
 | Config         | pydantic-settings                                           |
-| Database       | PostgreSQL via SQLAlchemy + psycopg 3, migrations via Alembic |
-| Cache / queue  | Redis (planned)                                             |
+| Database       | PostgreSQL 18 via SQLAlchemy 2 + psycopg 3, migrations via Alembic |
+| Cache / queue  | Redis 8                                                     |
 | Frontend       | React + TypeScript + Vite                                   |
 | Quality        | pytest, pytest-asyncio, Ruff, mypy                          |
-| Infrastructure | Docker / Docker Compose (planned)                           |
+| Infrastructure | Docker Compose (local PostgreSQL + Redis)                   |
 
 ## 7. Repository structure
 
@@ -96,7 +97,12 @@ Runs **inside the client's environment**.
 ├── backend/              # Central Discovery Core (Python package)
 │   ├── api/              #   FastAPI app (main.py) and routes
 │   ├── common/           #   settings (config.py) and shared utilities
-│   └── ...               #   connectors, orchestrator, store, risk, rights, ...
+│   ├── store/            #   database layer
+│   │   ├── base.py       #     declarative Base + UUID/timestamp mixins
+│   │   ├── database.py   #     lazy engine, session factory, get_db dependency
+│   │   ├── models/       #     ORM models (one module per entity)
+│   │   └── migrations/   #     Alembic environment + versions/
+│   └── ...               #   connectors, orchestrator, risk, rights, ...
 ├── agent/                # Scanner Agent (Python package, runs in client env)
 ├── console/              # Web console (React + TypeScript + Vite)
 ├── infrastructure/
@@ -105,8 +111,10 @@ Runs **inside the client's environment**.
 │   ├── unit/
 │   ├── integration/
 │   └── corpus/           # SYNTHETIC test data only, never real personal data
-├── docs/
+├── docs/                 # database.md: schema, data rules, audit-log requirements
 ├── scripts/
+├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8
+├── alembic.ini           # Alembic config (DB URL comes from settings, not this file)
 ├── .env.example          # Development configuration template
 ├── pyproject.toml        # Python deps + Ruff / pytest / mypy config
 └── uv.lock
@@ -114,21 +122,73 @@ Runs **inside the client's environment**.
 
 ## 8. Local setup
 
-Prerequisites: Python 3.12, [uv](https://docs.astral.sh/uv/), Node.js 22+ LTS with npm, Git.
-Docker Desktop is needed only later, for PostgreSQL and Redis.
+Prerequisites: Python 3.12, [uv](https://docs.astral.sh/uv/), Node.js 22+ LTS with npm, Git,
+Docker Desktop (for PostgreSQL and Redis).
 
 ```powershell
 # Python environment (creates .venv and installs locked dependencies)
 uv sync
 
 # Local configuration
-Copy-Item .env.example .env      # then adjust values locally; .env is git-ignored
+Copy-Item .env.example .env      # then set a local POSTGRES_PASSWORD (and the same value
+                                 # in DATABASE_URL). .env is git-ignored.
 
 # Frontend dependencies
 Set-Location console
 npm install
 Set-Location ..
 ```
+
+> **Port 5432 already in use?** If PostgreSQL is installed natively on Windows, it usually
+> listens on 5432. Set `POSTGRES_HOST_PORT=5433` in `.env` and use `:5433` in
+> `DATABASE_URL`. Use `127.0.0.1` rather than `localhost` in URLs: on Windows `localhost`
+> may resolve to IPv6 `::1` first, while the containers are published on IPv4 only.
+
+### Database and services
+
+**Start PostgreSQL and Redis** (and wait until both are healthy):
+
+```powershell
+docker compose up -d --wait
+```
+
+**Check container health:**
+
+```powershell
+docker compose ps                                   # STATUS should show "(healthy)"
+docker compose exec postgres pg_isready -U app -d discovery
+docker compose exec redis redis-cli ping            # -> PONG
+docker compose logs postgres --tail 50              # if something is wrong
+```
+
+**Run migrations:**
+
+```powershell
+uv run alembic upgrade head                         # apply all migrations
+uv run alembic current                              # show applied revision
+uv run alembic check                                # verify models and DB are in sync
+uv run alembic revision --autogenerate -m "describe change"   # after changing models
+```
+
+**Inspect database tables:**
+
+```powershell
+docker compose exec postgres psql -U app -d discovery -c "\dt"
+docker compose exec postgres psql -U app -d discovery -c "\d findings"
+```
+
+**Stop containers safely** (data is kept in the named volumes):
+
+```powershell
+docker compose stop          # stop, keep containers and data
+docker compose down          # remove containers and network, KEEP volumes and data
+```
+
+> ⚠️ `docker compose down -v` **deletes the database and Redis volumes**. Don't use it
+> unless you intend to wipe all local data.
+
+See [docs/database.md](docs/database.md) for the schema, the personal-data rules and the
+audit-log permission requirements.
 
 ## 9. Running the backend
 
@@ -140,10 +200,21 @@ uv run uvicorn backend.api.main:app --reload
 - Health check: http://127.0.0.1:8000/health
 - Interactive docs: http://127.0.0.1:8000/docs
 
+### Running backend tests
+
+```powershell
+uv run pytest                        # all tests; integration tests auto-skip if PostgreSQL is down
+uv run pytest -m "not integration"   # unit tests only (no database needed)
+uv run pytest -m integration         # integration tests (needs: docker compose up -d --wait)
+```
+
+Integration tests create and use a separate throwaway database, `discovery_test`, built from
+the Alembic migrations. They never touch the `discovery` database. Override the target
+with `TEST_DATABASE_URL` if needed.
+
 Quality checks:
 
 ```powershell
-uv run pytest
 uv run ruff check .
 uv run ruff format --check .
 uv run mypy
