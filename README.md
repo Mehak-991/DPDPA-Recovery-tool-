@@ -7,11 +7,14 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 4, validators, masking and safe finding storage. Project skeleton, minimal
-> API, PostgreSQL/Redis services, initial schema and migrations exist. The Scanner Agent takes
-> bounded read-only samples (PostgreSQL, MySQL), detects seven personal-data categories,
-> validates Aadhaar (Verhoeff), card numbers (Luhn) and GSTINs (mod-36), and masks values. The
-> Core stores metadata-only findings. Workflows are not implemented yet.
+> **Status:** Day 5, confidence scoring and seeded evaluation (end of week 1). Project
+> skeleton, minimal API, PostgreSQL/Redis services, initial schema and migrations exist. The
+> Scanner Agent takes bounded read-only samples (PostgreSQL, MySQL), detects seven
+> personal-data categories, validates Aadhaar (Verhoeff), card numbers (Luhn) and GSTINs
+> (mod-36, current/legacy state codes), masks values, scores each field and routes it to
+> confirm/review/drop. The Core stores metadata-only findings. A seeded synthetic corpus
+> measures precision and recall. Workflows are not implemented yet; see
+> [docs/week1-demo-note.md](docs/week1-demo-note.md).
 
 ## 2. Main objective
 
@@ -109,17 +112,20 @@ Runs **inside the client's environment**.
 │   └── ...               #   connectors, orchestrator, risk, rights, ...
 ├── agent/                # Scanner Agent (Python package, runs in client env)
 │   ├── extractor/        #   read-only samplers (≤ 1,000 rows): PostgreSQL, MySQL
-│   └── classifier/       #   detectors/, validators/, masking, match counter, findings
+│   ├── classifier/       #   detectors/, validators/, masking, context, scoring, findings
+│   └── evaluation/       #   seeded corpus, ground truth, seeding, metrics, baseline report
 ├── console/              # Web console (React + TypeScript + Vite)
 ├── infrastructure/
 │   └── docker/           # Container and compose definitions (later)
 ├── tests/
 │   ├── unit/
 │   ├── integration/
-│   └── corpus/           # SYNTHETIC test data only, never real personal data
+│   └── corpus/           # SYNTHETIC only: day5_ground_truth.json (no raw values)
 ├── docs/                 # database.md: schema, data rules, audit-log requirements
 │                         # sampling-and-detection.md: sampler + detector usage
 │                         # validation-and-safe-storage.md: checksums, masking, storage
+│                         # confidence-scoring-and-evaluation.md, evaluation/day5-baseline.md
+│                         # week1-demo-note.md
 ├── scripts/
 ├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8 (+ optional MySQL test source)
 ├── alembic.ini           # Alembic config (DB URL comes from settings, not this file)
@@ -200,7 +206,10 @@ audit-log permission requirements, and
 [docs/sampling-and-detection.md](docs/sampling-and-detection.md) for the Scanner Agent's
 sampler and pattern detectors, and
 [docs/validation-and-safe-storage.md](docs/validation-and-safe-storage.md) for checksum
-validation, masking and what may be persisted.
+validation, masking and what may be persisted, and
+[docs/confidence-scoring-and-evaluation.md](docs/confidence-scoring-and-evaluation.md) for
+confidence scoring, routing and the seeded precision/recall evaluation
+(`uv run python -m agent.evaluation baseline`).
 
 ## 9. Running the backend
 

@@ -151,15 +151,19 @@ with at least one candidate:
 | `candidate_count`    | rows with ≥ 1 regex candidate                                        |
 | `rejected_count`     | candidates that failed validation                                    |
 | `legacy_count`       | accepted candidates with a legacy code (GSTIN `25`/`28`)             |
-| `confidence`         | per-category heuristic when `match_count > 0`, else 0.0              |
+| `confidence`         | field-level score from `scoring.py` (0.0 when nothing was accepted)  |
 | `validation_method`  | `verhoeff`, `luhn`, `gstin-mod36` or `None`                          |
 | `validation_status`  | `valid` / `legacy` (all accepted were legacy) / `invalid` / `not_applicable` |
 | `masked_sample`      | masked value or `None`                                               |
 | `detector_version`   | e.g. `regex-1+verhoeff-1`: records which checks ran                  |
+| `name_hint`          | column name suggests the category                                    |
+| `context_hits`       | accepted rows with a category keyword near the match                 |
+| `route`              | `confirm` / `review` / `drop` from `confidence`                      |
 
-`is_reportable` is `match_count > 0`. Only reportable findings should be persisted.
-Confidence values (`CATEGORY_CONFIDENCE`) are initial heuristics that still need
-calibrating against a labelled synthetic corpus.
+`is_reportable` is `match_count > 0`. Only reportable findings should be persisted, and
+findings routed to `drop` should normally not be persisted. Since Day 5, `confidence` is
+computed by the field-level scorer and `route` is derived from it; see
+[confidence-scoring-and-evaluation.md](confidence-scoring-and-evaluation.md).
 
 ## What may be persisted
 
@@ -176,7 +180,8 @@ change was needed and no raw-value column exists.**
 | `masked_sample`    | payload, optional, must pass `looks_masked()` |
 
 `FindingRecord.from_payload` reads **only** these keys; anything else in the payload is
-ignored. `occurrence_count`, `candidate_count`, `rejected_count`, `legacy_count` and `validation_status`
+ignored. `occurrence_count`, `candidate_count`, `rejected_count`, `legacy_count`,
+`validation_status`, `name_hint`, `context_hits` and `route`
 are not persisted yet. Storing them would need a reviewed migration that adds integer and
 status columns.
 

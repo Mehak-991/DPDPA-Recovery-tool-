@@ -4,11 +4,11 @@ import pytest
 
 from agent.classifier.categories import PIICategory
 from agent.classifier.findings import (
-    CATEGORY_CONFIDENCE,
     ColumnFinding,
     build_findings,
     detector_version_for,
 )
+from agent.classifier.scoring import FieldStats, Route, confidence_score
 from agent.classifier.validators import (
     ValidationStatus,
     gstin_check_character,
@@ -39,7 +39,13 @@ def test_checksum_categories_count_only_valid_matches() -> None:
     assert aadhaar.validation_status is ValidationStatus.VALID
     assert aadhaar.masked_sample == "XXXXXXXX" + AADHAAR[-4:]
     assert aadhaar.detector_version == "regex-1+verhoeff-1"
-    assert aadhaar.confidence == CATEGORY_CONFIDENCE[PIICategory.AADHAAR]
+    # Scored from field statistics: 3 candidate rows, 2 valid, name hint "aadhaar".
+    expected = confidence_score(
+        FieldStats(PIICategory.AADHAAR, sample_size=4, matches=3, valid=2, name_hint=True)
+    )
+    assert aadhaar.confidence == expected
+    assert aadhaar.name_hint
+    assert aadhaar.route is Route.CONFIRM
 
     card = f[("card_no", PIICategory.CARD_NUMBER)]
     assert (card.candidate_count, card.match_count, card.rejected_count) == (3, 1, 2)
@@ -147,6 +153,9 @@ def test_payload_contains_only_metadata() -> None:
         "validation_status",
         "masked_sample",
         "detector_version",
+        "name_hint",
+        "context_hits",
+        "route",
     }
     assert payload["masked_sample"] == "t***@e***.com"
     assert payload["validation_status"] == "not_applicable"
@@ -173,6 +182,8 @@ def test_detector_version_records_validation(category: PIICategory, expected: st
     assert len(expected) <= 50  # findings.detector_version is VARCHAR(50)
 
 
-def test_confidence_defined_for_every_category() -> None:
-    assert set(CATEGORY_CONFIDENCE) == set(PIICategory)
-    assert all(0.0 < c <= 1.0 for c in CATEGORY_CONFIDENCE.values())
+def test_confidence_is_scored_and_routed_for_every_finding() -> None:
+    rows = [("ABCPE1234F test@example.com SBIN0001234 9876543210",), (None,)]
+    for finding in build_findings(rows, ["blob"]):
+        assert 0.0 <= finding.confidence <= 1.0
+        assert finding.route.value == finding.to_payload()["route"]
