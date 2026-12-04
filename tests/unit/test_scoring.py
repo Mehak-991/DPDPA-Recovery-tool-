@@ -11,9 +11,11 @@ from agent.classifier.scoring import (
     CONFIRM_THRESHOLD,
     EVIDENCE_WEIGHT,
     REVIEW_THRESHOLD,
+    SCORERS,
     FieldStats,
     Route,
     confidence_score,
+    guide_confidence_score,
     route,
     score_breakdown,
 )
@@ -237,3 +239,61 @@ def test_gstin_legacy_routing_preserved() -> None:
     assert leg.legacy_count == 4
     assert leg.confidence < cur.confidence
     assert leg.route is Route.CONFIRM
+
+
+# --------------------------------------------------------------------------- guide formula
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({}, 0.0),  # empty sample
+        ({"sample_size": 100}, 0.0),  # no candidates
+        ({"sample_size": 100, "matches": 100, "valid": 100}, 0.7),  # hit + validator
+        ({"sample_size": 100, "matches": 100, "valid": 100, "name_hint": True}, 0.9),
+        ({"sample_size": 100, "matches": 100, "valid": 100, "context_hits": 1}, 0.8),
+        (
+            {
+                "sample_size": 100,
+                "matches": 100,
+                "valid": 100,
+                "name_hint": True,
+                "context_hits": 5,
+            },
+            1.0,
+        ),
+        ({"sample_size": 100, "matches": 100, "valid": 10}, 0.4),  # validation fails
+        ({"sample_size": 100, "matches": 5, "valid": 5}, 0.3),  # hit rate exactly 0.05
+        ({"sample_size": 100, "matches": 6, "valid": 6}, 0.7),  # hit rate 0.06
+        ({"sample_size": 100, "matches": 10, "valid": 8}, 0.4),  # validator rate exactly 0.8
+        ({"sample_size": 100, "matches": 10, "valid": 9}, 0.7),  # validator rate 0.9
+    ],
+)
+def test_guide_formula_steps(kwargs: dict[str, object], expected: float) -> None:
+    assert guide_confidence_score(FieldStats(A, **kwargs)) == expected  # type: ignore[arg-type]
+
+
+def test_guide_formula_cannot_drop_frequent_failing_lookalikes() -> None:
+    # Documented structural difference: >5% hits always earns 0.4 under the guide.
+    order_numbers = FieldStats(A, sample_size=300, matches=300, valid=30)
+    assert route(guide_confidence_score(order_numbers)) is Route.REVIEW
+    assert route(confidence_score(order_numbers)) is Route.DROP
+
+
+def test_guide_formula_is_category_agnostic() -> None:
+    a = FieldStats(A, sample_size=100, matches=10, valid=10)
+    m = FieldStats(PIICategory.INDIAN_MOBILE, sample_size=100, matches=10, valid=10)
+    assert guide_confidence_score(a) == guide_confidence_score(m) == 0.7
+
+
+def test_scorers_registry_and_default() -> None:
+    assert SCORERS["weighted"] is confidence_score
+    assert SCORERS["guide"] is guide_confidence_score
+    rows = [("ABCPE1234F",)] * 10
+    [default] = build_findings(rows, ["data_2"])
+    [guide] = build_findings(rows, ["data_2"], scorer=guide_confidence_score)
+    assert default.confidence == confidence_score(
+        FieldStats(PIICategory.PAN, sample_size=10, matches=10, valid=10)
+    )
+    assert guide.confidence == 0.7
+    assert (default.route, guide.route) == (Route.REVIEW, Route.CONFIRM)

@@ -14,7 +14,7 @@ principal rights requests, retention, and breach response.
 > (mod-36, current/legacy state codes), masks values, scores each field and routes it to
 > confirm/review/drop. The Core stores metadata-only findings. A seeded synthetic corpus
 > measures precision and recall. Workflows are not implemented yet; see
-> [docs/week1-demo-note.md](docs/week1-demo-note.md).
+> [docs/week1-demo-note.md](docs/week1-demo-note.md) and [docs/roadmap.md](docs/roadmap.md).
 
 ## 2. Main objective
 

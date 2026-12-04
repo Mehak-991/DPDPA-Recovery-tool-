@@ -38,7 +38,7 @@ from agent.classifier.context import has_context, has_name_hint
 from agent.classifier.detectors import DEFAULT_DETECTORS, RegexDetector
 from agent.classifier.masking import mask_value
 from agent.classifier.match_counter import cell_to_text
-from agent.classifier.scoring import FieldStats, Route, confidence_score, route
+from agent.classifier.scoring import FieldStats, Route, Scorer, confidence_score, route
 from agent.classifier.validators import VALIDATION_METHODS, ValidationStatus, validate
 
 logger = logging.getLogger(__name__)
@@ -160,7 +160,9 @@ def _scan_cell(
     tally.context_rows += had_context
 
 
-def _finding(column: str, category: PIICategory, t: _Tally, sample_size: int) -> ColumnFinding:
+def _finding(
+    column: str, category: PIICategory, t: _Tally, sample_size: int, scorer: Scorer
+) -> ColumnFinding:
     hint = has_name_hint(column, category)
     stats = FieldStats(
         category=category,
@@ -179,7 +181,7 @@ def _finding(column: str, category: PIICategory, t: _Tally, sample_size: int) ->
         candidate_count=t.candidate_rows,
         rejected_count=t.rejected,
         sample_size=sample_size,
-        confidence=confidence_score(stats),
+        confidence=scorer(stats),
         validation_method=VALIDATION_METHODS.get(category),
         masked_sample=t.masked_sample,
         detector_version=detector_version_for(category),
@@ -195,8 +197,12 @@ def build_findings(
     *,
     detectors: Sequence[RegexDetector] = DEFAULT_DETECTORS,
     keep_masked_sample: bool = True,
+    scorer: Scorer = confidence_score,
 ) -> list[ColumnFinding]:
     """Detect, validate and mask over sampled rows; return metadata-only findings.
+
+    ``scorer`` turns each field's :class:`FieldStats` into ``confidence``; the default is
+    the selected weighted formula. Passing another scorer is meant for evaluation.
 
     Returns one :class:`ColumnFinding` for every (column, category) with at least one
     regex candidate, including candidates that all failed validation
@@ -230,7 +236,7 @@ def build_findings(
                 )
 
     findings = [
-        _finding(column, detector.category, t, sample_size)
+        _finding(column, detector.category, t, sample_size, scorer)
         for col_index, column in enumerate(columns)
         for det_index, detector in enumerate(detectors)
         if (t := tallies[col_index][det_index]).candidate_rows

@@ -1,0 +1,4 @@
+# Generated, byte-compared files must keep LF endings on every platform, including
+# Windows checkouts with core.autocrlf=true. The ground-truth manifest is compared with
+# freshly generated output in tests/unit/test_evaluation.py.
+tests/corpus/*.json text eol=lf

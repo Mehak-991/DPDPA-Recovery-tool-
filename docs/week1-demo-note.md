@@ -83,8 +83,19 @@ Each (field, category) receives a score in [0, 1] from field statistics:
 
 Routing uses the Developer Guide's thresholds: **≥ 0.70 confirm, ≥ 0.40 review,
 otherwise drop**. The formula is deterministic and documented, and its weights are
-initial values rather than calibrated ones. See
-[confidence-scoring-and-evaluation.md](confidence-scoring-and-evaluation.md).
+initial values rather than calibrated ones.
+
+This is a **documented deviation** from the Developer Guide's step formula (+0.4 hit
+rate > 5%, +0.3 validator rate > 80%, +0.2 name hint, +0.1 context). Both formulas were
+evaluated on the same corpus:
+
+* The guide formula confirms more true fields (confirm recall 0.938 vs 0.500).
+* However, it can never drop a look-alike column. Six numeric look-alike fields went to
+  review, against zero under the weighted formula.
+
+The weighted formula was kept as the default for that reason, and the choice is open
+for review. See
+[confidence-scoring-and-evaluation.md](confidence-scoring-and-evaluation.md#formula-selection-weighted-vs-developer-guide).
 
 ## Seeded evaluation methodology
 
@@ -155,4 +166,6 @@ formats), and IFSC and mobile have thin negative coverage. Full report:
   and Aadhaar candidates) and broadening corpus coverage (IFSC/mobile negatives, more
   generic fields), measured against this baseline.
 * A decision on persisting routing and scoring signals (a migration, with approval).
+* Corpus items still pending from the guide's §9.1 checklist: date of birth, under-18 and
+  guardian fields, S3 objects, log files and scanned PDFs (see [roadmap.md](roadmap.md)).
 * First console views of the data inventory.

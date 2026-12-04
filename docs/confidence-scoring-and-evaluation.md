@@ -26,6 +26,12 @@ Keyword lists are short, English and token-based, so `company` does not hint `pa
 
 ## Scoring formula
 
+> **Deviation from the Developer Guide.** The guide's confidence formula is a step
+> formula (below). The project's default is a different, weighted formula. Both are
+> implemented, and both were evaluated on the same corpus; see
+> [Formula selection](#formula-selection-weighted-vs-developer-guide). Routing thresholds
+> are the guide's, unchanged.
+
 Deterministic initial formula. **The weights are reasoned defaults, not calibrated
 values.** The seeded evaluation below is the baseline any future calibration must beat.
 
@@ -74,6 +80,108 @@ Reference points (all rows valid, no NULLs):
 | PAN                            | 0.65 → review       | 0.85 → confirm |
 | card, IFSC                     | 0.60 → review       | 0.80 → confirm |
 | mobile                         | 0.50 → review       | 0.70 → confirm |
+
+## Formula selection: weighted vs Developer Guide
+
+### The two formulas
+
+Developer Guide (`guide_confidence_score`), interpreted on the same `FieldStats`:
+
+```
+score = 0.4 * (matches / sample_size > 0.05)      # pattern hit rate
+      + 0.3 * (valid / matches > 0.8)             # validator rate
+      + 0.2 * name_hint
+      + 0.1 * (context_hits > 0)                  # any context hit
+```
+
+Weighted (`confidence_score`, the selected default): see [Scoring formula](#scoring-formula).
+
+Two interpretation choices were needed, because the guide does not define them:
+
+* For categories without a checksum (PAN, email, IFSC, mobile) every candidate is
+  accepted, so the validator rate is 1.0 and they always earn the +0.3.
+* "Context hit" is read as "at least one row with a context keyword".
+
+### Mathematical differences
+
+| Aspect | Guide | Weighted |
+| ------ | ----- | -------- |
+| Shape | Four on/off indicators; only 16 possible scores (0.0, 0.1, … 1.0) | Continuous, monotonic in every signal |
+| Hit rate | Candidate rate `matches / sample_size`, *before* validation; a step at 5% | Accepted rate `valid / sample_size`, *after* validation; linear up to 50% |
+| Validation | +0.3 only if more than 80% of candidates validate. A failing field keeps its hit-rate 0.4 | Category weight × `valid / matches`. A failing field loses most of its evidence |
+| Category | Same weights for every category | Weight per category (0.35 mobile … 0.55 Aadhaar/GSTIN/email) |
+| Context | Binary: any row | Fraction of valid rows |
+| GSTIN legacy | Not distinguished | Discounted by 0.25 of a row |
+| Sensitivity | A 4.9% vs 5.1% hit rate moves the score by 0.4 | Small input changes give small score changes |
+
+The structural consequence: under the guide formula, **any field where more than 5% of
+rows match the pattern scores at least 0.40**, so it can never be dropped, however many
+candidates fail their checksum. Under the weighted formula, failed validation drives the
+score down towards zero.
+
+### Results on the same corpus
+
+Generated from live PostgreSQL and MySQL (identical on both):
+[evaluation/day5-scoring-comparison.md](evaluation/day5-scoring-comparison.md).
+Cell-level detection is the same for both formulas; only field-level routing differs.
+
+| Fields (23 with candidates; 16 positive) | Weighted | Guide |
+| ---------------------------------------- | -------- | ----- |
+| confirm / review / drop                  | 8 / 8 / 7 | 15 / 7 / 1 |
+| Positive = confirm: TP / FP / FN         | 8 / 0 / 8 | 15 / 0 / 1 |
+| Precision / recall (confirm)             | 1.000 / 0.500 | 1.000 / 0.938 |
+| Positive = confirm or review: TP / FP / FN | 16 / 0 / 0 | 16 / 6 / 0 |
+| Precision / recall (confirm or review)   | 1.000 / 1.000 | 0.727 / 1.000 |
+
+Where they disagree:
+
+* **Look-alike numeric columns** (`order_number`, `event_ts`, `random_digits`, and the
+  Aadhaar-shaped prefixes in `card_number` and `mobile_no`): the weighted formula drops
+  all six. The guide formula scores each exactly 0.40, so all six go to **review**.
+* **Free text with context** (`remarks`) and **generic names** (`data_2`): the guide
+  formula confirms six of the seven `remarks` categories and `data_2`. The weighted
+  formula sends them to **review**, because sparse matches without a name hint stay
+  below 0.70 even with context.
+
+Neither formula produced a false *confirm* on this corpus.
+
+### Selected approach and why
+
+**The weighted formula remains the default.** This is a deliberate, documented deviation
+from the Developer Guide's formula; the guide's routing thresholds are kept unchanged.
+
+Reasons:
+
+1. **The drop route works.** The guide formula dropped 1 of 23 fields. Real databases are
+   full of numeric IDs, timestamps and amounts, and every such column with more than 5%
+   pattern-shaped values would join the review queue. Here, 6 of its 7 review items were
+   false. The weighted formula's review queue held 8 items, all true.
+2. **Failed validation should lower confidence.** A column where about 90% of
+   Aadhaar-shaped values fail Verhoeff is evidence *against* Aadhaar. The guide formula
+   ignores that once the hit rate passes 5%.
+3. **Category specificity matters.** Under the guide formula, a column with more than 5%
+   random 10-digit numbers starting 6-9 scores 0.4 + 0.3 = 0.70 and is **confirmed** as
+   mobile with no checksum at all. Here `random_digits` happened to stay at 2.3% and was
+   dropped.
+4. **No positive field was lost.** Weighted recall with confirm or review is 1.000. Its
+   cost is review workload for sparse free-text and generic-name fields, which a reviewer
+   would confirm.
+
+What the guide formula does better: **confirm-level recall (0.938 vs 0.500)**, meaning
+fewer true fields need a reviewer. If reviewer time for true positives matters more than
+review-queue noise, the guide formula, or a hybrid that adds a validation gate to it, is
+reasonable.
+
+Caveats:
+
+* Both the weighted formula and the corpus were written by the same author, so the
+  comparison may favour the weighted formula.
+* 23 fields is a small sample.
+* Neither formula is calibrated.
+
+**Switching the default is a one-line change** (`build_findings(scorer=...)` or the
+default argument), and `uv run python -m agent.evaluation compare-scoring` re-runs this
+comparison.
 
 ## Routing
 
@@ -139,6 +247,11 @@ independently of what the detectors later find.
 real identifiers, so the repository stores the generator, the seed and a SHA-256 digest
 instead. A unit test regenerates the corpus and checks the committed manifest
 byte-for-byte.
+
+**Coverage against Developer Guide §9.1:** Aadhaar, PAN, mobile, email, card, invalid
+checksums, look-alikes, PostgreSQL and MySQL are covered. Date of birth, under-18 records,
+guardian fields, S3 objects, log files and scanned PDFs are **pending** and tracked in
+[roadmap.md](roadmap.md).
 
 ### Ground truth (`ground_truth.py`)
 

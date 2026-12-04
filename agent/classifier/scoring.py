@@ -39,7 +39,7 @@ Routing thresholds come from the Developer Guide and are fixed here: >= 0.70 con
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final
@@ -159,3 +159,49 @@ def score_breakdown(stats: FieldStats) -> ScoreBreakdown:
 def confidence_score(stats: FieldStats) -> float:
     """Normalised confidence in [0, 1] for ``stats`` (see module docstring)."""
     return score_breakdown(stats).score
+
+
+# --------------------------------------------------------------------------- guide formula
+
+GUIDE_HIT_RATE_THRESHOLD: Final = 0.05
+GUIDE_VALIDATOR_RATE_THRESHOLD: Final = 0.8
+GUIDE_HIT_WEIGHT: Final = 0.4
+GUIDE_VALIDATOR_WEIGHT: Final = 0.3
+GUIDE_NAME_HINT_WEIGHT: Final = 0.2
+GUIDE_CONTEXT_WEIGHT: Final = 0.1
+
+
+def guide_confidence_score(stats: FieldStats) -> float:
+    """The Developer Guide's step formula, kept for comparison (not the default).
+
+    Interpretation of the guide's signals with the same :class:`FieldStats`:
+
+    * pattern hit rate = ``matches / sample_size``; +0.4 if > 0.05
+    * validator rate   = ``valid / matches``; +0.3 if > 0.8 (categories without a
+      checksum accept every candidate, so their rate is 1.0)
+    * name hint        = +0.2
+    * context hit      = +0.1 if ``context_hits > 0`` (at least one row)
+
+    Empty samples and fields with no candidates score 0.0. The result is in [0, 1].
+    """
+    if stats.sample_size == 0 or stats.matches == 0:
+        return 0.0
+    score = 0.0
+    if stats.matches / stats.sample_size > GUIDE_HIT_RATE_THRESHOLD:
+        score += GUIDE_HIT_WEIGHT
+    if stats.valid / stats.matches > GUIDE_VALIDATOR_RATE_THRESHOLD:
+        score += GUIDE_VALIDATOR_WEIGHT
+    if stats.name_hint:
+        score += GUIDE_NAME_HINT_WEIGHT
+    if stats.context_hits > 0:
+        score += GUIDE_CONTEXT_WEIGHT
+    return round(min(1.0, score), SCORE_DECIMALS)
+
+
+Scorer = Callable[[FieldStats], float]
+
+SCORERS: Final[Mapping[str, Scorer]] = {
+    "weighted": confidence_score,
+    "guide": guide_confidence_score,
+}
+"""``weighted`` is the selected default (see docs); ``guide`` is the Developer Guide's."""

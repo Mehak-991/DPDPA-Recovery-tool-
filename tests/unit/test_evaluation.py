@@ -10,6 +10,7 @@ from sqlalchemy import create_engine
 from agent.classifier.categories import PIICategory
 from agent.classifier.detectors import DEFAULT_DETECTORS
 from agent.classifier.findings import build_findings
+from agent.classifier.scoring import SCORERS
 from agent.classifier.validators import ValidationStatus, validate
 from agent.evaluation.corpus import (
     CORPUS_VERSION,
@@ -25,7 +26,7 @@ from agent.evaluation.ground_truth import (
     load_manifest,
 )
 from agent.evaluation.metrics import Counts, format_ratio, precision, recall
-from agent.evaluation.report import SourceStatus, render_report
+from agent.evaluation.report import SourceStatus, render_report, render_scoring_comparison
 from agent.evaluation.runner import EvaluationResult, evaluate, samples_from_corpus
 from agent.evaluation.seeding import UnsafeSeedTargetError, check_test_database
 
@@ -113,8 +114,32 @@ def test_corpus_is_reproducible(corpus: Corpus) -> None:
     assert corpus_digest(generate_corpus(DEFAULT_SEED + 1)) != corpus_digest(corpus)
 
 
+def _normalized_text(path: Path) -> str:
+    """File content with CRLF/CR normalised to LF, independent of how it was checked out.
+
+    Explicit on purpose: comparing must not depend on ``read_text``'s implicit
+    universal-newline handling.
+    """
+    return path.read_bytes().decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def test_manifest_comparison_is_line_ending_independent(corpus: Corpus, tmp_path: Path) -> None:
+    generated = dump_manifest(build_manifest(corpus))
+    crlf = tmp_path / "manifest_crlf.json"
+    crlf.write_bytes(generated.replace("\n", "\r\n").encode("utf-8"))
+    lf = tmp_path / "manifest_lf.json"
+    lf.write_bytes(generated.encode("utf-8"))
+    assert b"\r\n" in crlf.read_bytes()
+    assert _normalized_text(crlf) == _normalized_text(lf) == generated
+
+
+def test_manifest_is_checked_out_with_lf_attribute() -> None:
+    attributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+    assert "tests/corpus/*.json text eol=lf" in attributes
+
+
 def test_committed_manifest_matches_generator(corpus: Corpus) -> None:
-    committed = MANIFEST_PATH.read_text(encoding="utf-8")
+    committed = _normalized_text(MANIFEST_PATH)
     assert committed == dump_manifest(build_manifest(corpus)), (
         "Manifest is stale: run `uv run python -m agent.evaluation manifest`"
     )
@@ -314,3 +339,29 @@ def test_committed_baseline_report_contains_no_raw_values(corpus: Corpus) -> Non
     text = report.read_text(encoding="utf-8")
     assert build_manifest(corpus)["corpus_sha256"] in text  # report matches this corpus
     _assert_no_raw(text, corpus, "committed baseline report")
+
+
+def test_scoring_comparison_reports_both_formulas_without_raw_values(corpus: Corpus) -> None:
+    manifest = build_manifest(corpus)
+    samples = samples_from_corpus(corpus)
+    results = {n: evaluate(manifest, samples, source="mem", scorer=s) for n, s in SCORERS.items()}
+    # Cell-level detection does not depend on the scorer.
+    assert results["weighted"].cell_counts == results["guide"].cell_counts
+    text = render_scoring_comparison(
+        manifest,
+        [
+            (SourceStatus("In-memory", "no database", None), results),
+            (SourceStatus("MySQL", "no URL", None, "no database URL configured"), {}),
+        ],
+    )
+    assert "| weighted | guide |" in text
+    assert "**not run**: no database URL configured" in text
+    _assert_no_raw(text, corpus, "scoring comparison report")
+
+
+def test_committed_scoring_comparison_contains_no_raw_values(corpus: Corpus) -> None:
+    text = (REPO_ROOT / "docs" / "evaluation" / "day5-scoring-comparison.md").read_text(
+        encoding="utf-8"
+    )
+    assert build_manifest(corpus)["corpus_sha256"] in text
+    _assert_no_raw(text, corpus, "committed scoring comparison")

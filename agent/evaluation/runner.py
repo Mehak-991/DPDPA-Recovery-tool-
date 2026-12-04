@@ -24,7 +24,7 @@ from sqlalchemy import Engine
 
 from agent.classifier.categories import PIICategory
 from agent.classifier.findings import ColumnFinding, build_findings
-from agent.classifier.scoring import Route
+from agent.classifier.scoring import Route, Scorer, confidence_score
 from agent.evaluation.corpus import Cell, Corpus
 from agent.evaluation.ground_truth import Manifest
 from agent.evaluation.metrics import Counts
@@ -127,7 +127,11 @@ def _cell_predictions(
 
 
 def evaluate(
-    manifest: Manifest, samples: Mapping[str, TableSample], *, source: str
+    manifest: Manifest,
+    samples: Mapping[str, TableSample],
+    *,
+    source: str,
+    scorer: Scorer = confidence_score,
 ) -> EvaluationResult:
     """Compare pipeline output on ``samples`` with ``manifest`` ground truth."""
     expected_rows = {t: int(info["row_count"]) for t, info in manifest["tables"].items()}
@@ -145,7 +149,7 @@ def evaluate(
         table_predictions, ids = _cell_predictions(table, tuple(columns), rows)
         predicted.update(table_predictions)
         sampled_ids[table] = ids
-        for f in build_findings(rows, columns, keep_masked_sample=False):
+        for f in build_findings(rows, columns, keep_masked_sample=False, scorer=scorer):
             field_findings[(table, f.column, f.category)] = f
 
     # Ground truth (positives only; everything else is negative), restricted to sampled rows.

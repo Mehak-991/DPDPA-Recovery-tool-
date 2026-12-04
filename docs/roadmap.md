@@ -1,0 +1,52 @@
+# Roadmap: pending items
+
+Items that belong to later development days. The order and day numbers follow the
+Developer Guide; nothing here is implemented yet. Keep this list in sync with
+[week1-demo-note.md](week1-demo-note.md).
+
+## Evaluation corpus coverage (Developer Guide §9.1)
+
+Status of the Day 5 seeded corpus (`agent/evaluation/corpus.py`, version `day5-v1`)
+against the guide's corpus checklist:
+
+| Guide item                               | Status      | Notes |
+| ---------------------------------------- | ----------- | ----- |
+| Aadhaar                                  | Covered     | valid (two formats), invalid Verhoeff, 12-digit look-alikes |
+| PAN                                      | Covered     | valid, invalid holder-type structure, generic column name |
+| Mobile                                   | Covered     | valid in five formats; only 6 look-alikes (thin) |
+| Email                                    | Covered     | valid on reserved `example.*` domains, rule-breaking look-alikes |
+| Card                                     | Covered     | 15/16/19-digit valid, invalid Luhn, timestamp/random look-alikes |
+| Date of birth                            | **Pending** | no DOB detector exists yet |
+| Invalid checksums                        | Covered     | Aadhaar, card, GSTIN (and GSTIN invalid state codes) |
+| Look-alike identifiers                   | Covered     | order numbers, timestamps, random digits, email-like text |
+| Under-18 records                         | **Pending** | needs DOB detection and age derivation first |
+| Guardian fields                          | **Pending** | needs a guardian/parent field classifier (DPDPA s.9 children's data) |
+| PostgreSQL                               | Covered     | seeded, sampled and evaluated in `discovery_test` |
+| MySQL                                    | Covered     | seeded, sampled and evaluated in `sampler_test` |
+| S3 objects                               | **Pending** | no object-store connector yet |
+| Log files                                | **Pending** | no file/log connector or line-oriented extraction yet |
+| Scanned PDFs                             | **Pending** | needs document extraction and OCR |
+
+Also covered beyond the checklist: IFSC (positives only, so its false-positive behaviour
+is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
+
+## Pending work (later days)
+
+* **Date of birth and minors.** A DOB detector (common Indian date formats, plausibility
+  bounds), age derivation, under-18 flagging and guardian-field detection. Corpus
+  additions: DOB columns, minors' rows linked to guardian fields, date look-alikes
+  (transaction dates, expiry dates).
+* **Unstructured and file sources.** Connectors for S3 objects and log files, with
+  bounded sampling (bytes/lines) on the same read-only, no-raw-retention principles.
+  Corpus additions: synthetic objects and log lines.
+* **Scanned documents.** PDF text extraction and OCR, plus synthetic scanned-PDF
+  fixtures.
+* **Corpus depth.** IFSC and mobile negatives, more generic-named and free-text fields
+  per category, so that field-level metrics become meaningful.
+* **Scoring.** Calibrate weights on a larger, independently authored corpus. Decide on
+  the formula choice (see
+  [confidence-scoring-and-evaluation.md](confidence-scoring-and-evaluation.md#formula-selection-weighted-vs-developer-guide)).
+* **Persistence (needs approval).** A migration for `name_hint`, `context_hits`,
+  occurrence counts and validation status on `findings`, if they are wanted for audit.
+* **End to end.** Scan orchestration, agent-to-Core transport with authentication, and
+  console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).
