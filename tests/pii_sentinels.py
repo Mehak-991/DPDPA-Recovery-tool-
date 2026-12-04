@@ -49,6 +49,11 @@ _GSTIN_BODY = "29ZQXPS7391K1Z"
 _GSTIN = _GSTIN_BODY + gstin_check_character(_GSTIN_BODY)
 _GSTIN_BAD = _GSTIN_BODY + ("A" if _GSTIN[-1] != "A" else "B")
 
+_GSTIN_LEGACY_BODY = "28ZQYPT4826M1Z"  # legacy state code 28
+_GSTIN_LEGACY = _GSTIN_LEGACY_BODY + gstin_check_character(_GSTIN_LEGACY_BODY)
+_GSTIN_99_BODY = "99ZQWPH5937N1Z"  # unrecognised state code 99, checksum correct
+_GSTIN_99 = _GSTIN_99_BODY + gstin_check_character(_GSTIN_99_BODY)
+
 
 def _spaced(digits: str) -> str:
     return " ".join(digits[i : i + 4] for i in range(0, len(digits), 4))
@@ -85,6 +90,14 @@ SENTINELS: tuple[Sentinel, ...] = (
     ),
     Sentinel("gstin_valid", PIICategory.GSTIN, _GSTIN, True, (_GSTIN, "ZQXPS7391K")),
     Sentinel("gstin_bad_check", PIICategory.GSTIN, _GSTIN_BAD, False, (_GSTIN_BAD, "ZQXPS")),
+    Sentinel(
+        "gstin_legacy_code",
+        PIICategory.GSTIN,
+        _GSTIN_LEGACY,
+        True,  # valid structure/checksum; reported as legacy, not discarded
+        (_GSTIN_LEGACY, "ZQYPT4826M"),
+    ),
+    Sentinel("gstin_code_99", PIICategory.GSTIN, _GSTIN_99, False, (_GSTIN_99, "ZQWPH5937N")),
     Sentinel("pan", PIICategory.PAN, "QZWPK4826J", True, ("QZWPK4826J", "QZWPK")),
     Sentinel("pan_bad_holder", PIICategory.PAN, "QZWDK4826J", False, ("QZWDK4826J", "QZWDK")),
     Sentinel(

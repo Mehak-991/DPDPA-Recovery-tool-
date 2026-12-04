@@ -13,9 +13,12 @@ import pytest
 from agent.classifier.categories import PIICategory
 from agent.classifier.detectors import AADHAAR_DETECTOR, CARD_NUMBER_DETECTOR, GSTIN_DETECTOR
 from agent.classifier.validators import (
+    GSTIN_LEGACY_STATE_CODES,
     GSTIN_STATE_CODES,
     VALIDATION_METHODS,
+    GstinValidationResult,
     ValidationStatus,
+    classify_gstin,
     gstin_check_character,
     is_valid_aadhaar,
     is_valid_card_number,
@@ -233,13 +236,14 @@ def test_luhn_check_digit_rejects_bad_input() -> None:
 
 # --------------------------------------------------------------------------- GSTIN
 
-GSTIN_BODIES = ["29ZQXPS7391K1Z", "07QZWCB4826J2Z", "38ABCFE0001H9Z", "99AAAPA1111AAZ"]
+GSTIN_BODIES = ["29ZQXPS7391K1Z", "07QZWCB4826J2Z", "38ABCFE0001H9Z", "97AAAPA1111AAZ"]
 
 
 @pytest.mark.parametrize("body", GSTIN_BODIES)
 def test_gstin_valid(body: str) -> None:
     gstin = with_gstin_check(body)
     assert is_valid_gstin(gstin)
+    assert classify_gstin(gstin) is GstinValidationResult.VALID_CURRENT
     assert validate(PIICategory.GSTIN, gstin) is ValidationStatus.VALID
     assert GSTIN_DETECTOR.find_all(gstin)[0].value == gstin
 
@@ -262,19 +266,81 @@ def test_gstin_checksum_detects_single_character_changes() -> None:
                 assert gstin_check_character(mutated[:14]) != good[-1]
 
 
-@pytest.mark.parametrize("state", ["00", "39", "50", "96", "98"])
-def test_gstin_invalid_state_code(state: str) -> None:
-    assert not is_valid_gstin(with_gstin_check(state + "ZQXPS7391K1Z"))
+CURRENT_STATE_CODES = [f"{n:02d}" for n in (*range(1, 25), 26, 27, *range(29, 39))] + ["97"]
+LEGACY_STATE_CODES = ["25", "28"]
+INVALID_STATE_CODES = ["00", "99", "39", "40", "50", "96", "98"]
 
 
-@pytest.mark.parametrize("state", ["01", "25", "28", "37", "38", "97", "99"])
-def test_gstin_documented_state_codes_accepted(state: str) -> None:
-    assert state in GSTIN_STATE_CODES
-    assert is_valid_gstin(with_gstin_check(state + "ZQXPS7391K1Z"))
+def gstin_for_state(state: str) -> str:
+    return with_gstin_check(state + "ZQXPS7391K1Z")
 
 
-def test_gstin_state_code_set_is_exactly_documented() -> None:
-    assert {f"{n:02d}" for n in range(1, 39)} | {"97", "99"} == GSTIN_STATE_CODES
+def test_gstin_state_code_sets_match_approved_rule() -> None:
+    assert set(CURRENT_STATE_CODES) == GSTIN_STATE_CODES
+    assert set(LEGACY_STATE_CODES) == GSTIN_LEGACY_STATE_CODES
+    assert not GSTIN_STATE_CODES & GSTIN_LEGACY_STATE_CODES
+    assert "99" not in GSTIN_STATE_CODES | GSTIN_LEGACY_STATE_CODES
+
+
+@pytest.mark.parametrize("state", CURRENT_STATE_CODES)
+def test_gstin_current_state_codes(state: str) -> None:
+    gstin = gstin_for_state(state)
+    assert classify_gstin(gstin) is GstinValidationResult.VALID_CURRENT
+    assert is_valid_gstin(gstin)
+    assert validate(PIICategory.GSTIN, gstin) is ValidationStatus.VALID
+
+
+@pytest.mark.parametrize("state", LEGACY_STATE_CODES)
+def test_gstin_legacy_state_codes(state: str) -> None:
+    gstin = gstin_for_state(state)
+    assert classify_gstin(gstin) is GstinValidationResult.LEGACY_CODE
+    # Not silently accepted as current ...
+    assert not is_valid_gstin(gstin)
+    # ... and not discarded as ordinary invalid data.
+    assert validate(PIICategory.GSTIN, gstin) is ValidationStatus.LEGACY
+
+
+@pytest.mark.parametrize("state", LEGACY_STATE_CODES)
+def test_gstin_legacy_code_still_requires_valid_pan_and_checksum(state: str) -> None:
+    good = gstin_for_state(state)
+    wrong_check = good[:14] + ("A" if good[14] != "A" else "B")
+    assert classify_gstin(wrong_check) is GstinValidationResult.INVALID_CHECKSUM
+    bad_pan = with_gstin_check(state + "ZQXDS7391K1Z")
+    assert classify_gstin(bad_pan) is GstinValidationResult.INVALID_PAN
+    for value in (wrong_check, bad_pan):
+        assert validate(PIICategory.GSTIN, value) is ValidationStatus.INVALID
+
+
+def test_gstin_code_99_is_invalid_state_code() -> None:
+    gstin = gstin_for_state("99")
+    assert GSTIN_DETECTOR.search(gstin)  # the regex alone still finds it
+    assert classify_gstin(gstin) is GstinValidationResult.INVALID_STATE_CODE
+    assert not is_valid_gstin(gstin)
+    assert validate(PIICategory.GSTIN, gstin) is ValidationStatus.INVALID
+
+
+@pytest.mark.parametrize("state", INVALID_STATE_CODES)
+def test_gstin_unrecognised_state_codes(state: str) -> None:
+    gstin = gstin_for_state(state)  # correct checksum, so only the state code is wrong
+    assert classify_gstin(gstin) is GstinValidationResult.INVALID_STATE_CODE
+    assert not is_valid_gstin(gstin)
+    assert validate(PIICategory.GSTIN, gstin) is ValidationStatus.INVALID
+
+
+@pytest.mark.parametrize("state", ["00", "99"])
+def test_gstin_invalid_state_code_reported_before_checksum(state: str) -> None:
+    wrong_check = gstin_for_state(state)[:14] + "0"
+    assert classify_gstin(wrong_check) is GstinValidationResult.INVALID_STATE_CODE
+
+
+def test_gstin_classify_reports_each_failure_kind() -> None:
+    good = gstin_for_state("29")
+    assert classify_gstin("27ABCPE1234F1Y5") is GstinValidationResult.INVALID_FORMAT
+    assert classify_gstin(None) is GstinValidationResult.INVALID_FORMAT
+    assert classify_gstin(with_gstin_check("29ZQXDS7391K1Z")) is GstinValidationResult.INVALID_PAN
+    bad_check = good[:14] + ("A" if good[14] != "A" else "B")
+    assert classify_gstin(bad_check) is GstinValidationResult.INVALID_CHECKSUM
+    assert classify_gstin(good) is GstinValidationResult.VALID_CURRENT
 
 
 @pytest.mark.parametrize(
@@ -302,6 +368,7 @@ def test_gstin_invalid_embedded_pan(pan: str) -> None:
 )
 def test_gstin_malformed(bad: object) -> None:
     assert not is_valid_gstin(bad)
+    assert classify_gstin(bad) is not GstinValidationResult.VALID_CURRENT
 
 
 @pytest.mark.parametrize("bad", ["", "29ZQXPS7391K1", "29ZQXPS7391K1z", "29ZQXPS7391K1@"])

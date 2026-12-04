@@ -42,11 +42,15 @@ confirmed. `validate(category, value)` returns:
 * `valid`: structure and checksum are correct;
 * `invalid`: malformed, or wrong checksum (the candidate is **not** counted as a match);
 * `not_applicable`: the category has no checksum (PAN, email, IFSC, mobile). The regex
-  match is the only evidence.
+  match is the only evidence;
+* `legacy`: structure and checksum are correct, but the identifier uses a legacy code
+  (currently only GSTIN state codes `25` and `28`). It **is** counted as a match, because
+  it is still a real identifier, and is also counted in `legacy_count`.
 
 **None of this checks a registry.** A valid Aadhaar checksum does not mean the number
 was issued by UIDAI, a Luhn-valid number may never have been issued as a card, and a
-valid GSTIN is not proof of GST registration.
+valid GSTIN (current or legacy) is not proof that it is, or ever was, registered or active
+in the GST registry.
 
 Validators are pure functions. They return `False` for any bad input (`None`, non-strings,
 non-ASCII digits, wrong lengths) and never raise, log or keep the value. The check-digit
@@ -75,18 +79,40 @@ helpers (`verhoeff_check_digit`, `luhn_check_digit`, `gstin_check_character`) ra
 
 ### GSTIN (`validators/gstin.py`)
 
-In order:
+`classify_gstin(value)` runs these checks in order and stops at the first failure:
 
-1. Layout: `\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]`, exactly 15 characters, upper case.
-2. **State code** (project rule, `GSTIN_STATE_CODES`): `01`–`38` plus `97` (Other
-   Territory) and `99` (Centre Jurisdiction). Retired codes `25` and `28` are accepted
-   because registrations issued under them may still be in stored data. `00`, `39`–`96`
-   and `98` are rejected. Update this set if the official list changes.
+1. **Layout**: `\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]`, exactly 15 characters, upper
+   case → otherwise `invalid_format`.
+2. **State code** (approved project rule):
+
+   | Codes                                  | Meaning  | Result if the rest is valid |
+   | -------------------------------------- | -------- | --------------------------- |
+   | `01`–`24`, `26`–`27`, `29`–`38`, `97`  | current  | `valid_current`             |
+   | `25`, `28`                             | legacy   | `legacy_code`               |
+   | everything else, **including `99`**    | unrecognised | `invalid_state_code` (reported at once, before the PAN and checksum) |
+
+   `25` (Daman & Diu, merged into `26`) and `28` (pre-2014 Andhra Pradesh) are not
+   accepted as current, and not discarded as ordinary invalid data, because historic
+   records can still hold them. The sets are `GSTIN_STATE_CODES` (current) and
+   `GSTIN_LEGACY_STATE_CODES`. Update them if the approved list changes.
 3. **Embedded PAN** (characters 3–12) must match the PAN pattern, including a valid
-   holder-type letter in position 4.
+   holder-type letter in position 4 → otherwise `invalid_pan`.
 4. **Check character**: GSTN mod-36. Map `0-9A-Z` to 0–35, multiply the first 14
    characters by 1, 2, 1, 2, … from the left, add `product // 36 + product % 36` for
-   each, and the check value is `(36 − sum mod 36) mod 36`.
+   each, and the check value is `(36 − sum mod 36) mod 36` → otherwise `invalid_checksum`.
+
+`legacy_code` is only returned when steps 1, 3 and 4 all pass, so it always means
+"well-formed, but issued under a retired state code".
+
+| `classify_gstin` result | `is_valid_gstin` | `validate(GSTIN, …)` | In findings              |
+| ----------------------- | ---------------- | -------------------- | ------------------------ |
+| `valid_current`         | `True`           | `valid`              | match                    |
+| `legacy_code`           | `False`          | `legacy`             | match, plus `legacy_count` |
+| `invalid_state_code`, `invalid_pan`, `invalid_checksum`, `invalid_format` | `False` | `invalid` | `rejected_count` |
+
+**This is structural and checksum validation only.** It does not query the GST portal or
+registry, so it cannot tell whether a GSTIN was ever issued, is active, or belongs to the
+business it appears with.
 
 ## Masking (`agent/classifier/masking.py`)
 
@@ -124,9 +150,10 @@ with at least one candidate:
 | `occurrence_count`   | accepted candidates in total                                         |
 | `candidate_count`    | rows with ≥ 1 regex candidate                                        |
 | `rejected_count`     | candidates that failed validation                                    |
+| `legacy_count`       | accepted candidates with a legacy code (GSTIN `25`/`28`)             |
 | `confidence`         | per-category heuristic when `match_count > 0`, else 0.0              |
 | `validation_method`  | `verhoeff`, `luhn`, `gstin-mod36` or `None`                          |
-| `validation_status`  | `valid` / `invalid` / `not_applicable` for the column                |
+| `validation_status`  | `valid` / `legacy` (all accepted were legacy) / `invalid` / `not_applicable` |
 | `masked_sample`      | masked value or `None`                                               |
 | `detector_version`   | e.g. `regex-1+verhoeff-1`: records which checks ran                  |
 
@@ -149,7 +176,7 @@ change was needed and no raw-value column exists.**
 | `masked_sample`    | payload, optional, must pass `looks_masked()` |
 
 `FindingRecord.from_payload` reads **only** these keys; anything else in the payload is
-ignored. `occurrence_count`, `candidate_count`, `rejected_count` and `validation_status`
+ignored. `occurrence_count`, `candidate_count`, `rejected_count`, `legacy_count` and `validation_status`
 are not persisted yet. Storing them would need a reviewed migration that adds integer and
 status columns.
 

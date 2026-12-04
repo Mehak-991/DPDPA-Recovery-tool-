@@ -78,6 +78,34 @@ def test_gstin_validated_and_masked() -> None:
     assert gst.masked_sample == "29XXXXXXXXXX" + GSTIN[-3:]
 
 
+def test_legacy_gstin_kept_and_counted_not_rejected() -> None:
+    legacy = "28ZQXPS7391K1Z" + gstin_check_character("28ZQXPS7391K1Z")
+    rows = [(GSTIN,), (legacy,), (legacy,)]
+    gst = by_key(build_findings(rows, ["gst"]))[("gst", PIICategory.GSTIN)]
+    assert (gst.match_count, gst.occurrence_count) == (3, 3)
+    assert (gst.legacy_count, gst.rejected_count) == (2, 0)
+    assert gst.validation_status is ValidationStatus.VALID  # one current GSTIN present
+    assert gst.to_payload()["legacy_count"] == 2
+
+
+def test_column_with_only_legacy_gstins_reports_legacy_status() -> None:
+    legacy = "25ZQXPS7391K1Z" + gstin_check_character("25ZQXPS7391K1Z")
+    [gst] = build_findings([(legacy,)], ["gst"])
+    assert gst.is_reportable
+    assert gst.legacy_count == 1
+    assert gst.validation_status is ValidationStatus.LEGACY
+    assert gst.to_payload()["validation_status"] == "legacy"
+    assert gst.masked_sample == "25XXXXXXXXXX" + legacy[-3:]
+
+
+def test_gstin_code_99_rejected_in_findings() -> None:
+    code99 = "99ZQXPS7391K1Z" + gstin_check_character("99ZQXPS7391K1Z")
+    [gst] = build_findings([(code99,)], ["gst"])
+    assert (gst.match_count, gst.rejected_count, gst.legacy_count) == (0, 1, 0)
+    assert gst.masked_sample is None
+    assert gst.validation_status is ValidationStatus.INVALID
+
+
 def test_card_shaped_aadhaar_overlap_reduced_by_checksums() -> None:
     # "4111 1111 1111 1111" has an Aadhaar-shaped prefix; Verhoeff rejects it.
     f = by_key(build_findings([("4111 1111 1111 1111",)], ["c"]))
@@ -112,6 +140,7 @@ def test_payload_contains_only_metadata() -> None:
         "occurrence_count",
         "candidate_count",
         "rejected_count",
+        "legacy_count",
         "sample_size",
         "confidence",
         "validation_method",

@@ -17,6 +17,9 @@ Counting rules (per column and category):
 * ``occurrence_count``: accepted candidates in total (a cell may hold several).
 * ``rejected_count``: candidates that failed validation (for example, card-shaped
   numbers that fail Luhn).
+* ``legacy_count``: accepted candidates that are valid but use a legacy code (GSTIN
+  state codes 25 and 28). They are included in ``occurrence_count`` / ``match_count``
+  because they are still real identifiers, and are counted here so they stay visible.
 """
 
 import logging
@@ -72,6 +75,7 @@ class ColumnFinding:
     validation_method: str | None
     masked_sample: str | None = field(repr=False)  # defence in depth: not in tracebacks
     detector_version: str
+    legacy_count: int = 0
 
     @property
     def is_reportable(self) -> bool:
@@ -80,10 +84,18 @@ class ColumnFinding:
 
     @property
     def validation_status(self) -> ValidationStatus:
-        """Validation outcome for the column as a whole."""
+        """Validation outcome for the column as a whole.
+
+        ``LEGACY`` when every accepted candidate used a legacy code; ``VALID`` when at
+        least one was valid and current; ``INVALID`` when nothing was accepted.
+        """
         if self.validation_method is None:
             return ValidationStatus.NOT_APPLICABLE
-        return ValidationStatus.VALID if self.match_count else ValidationStatus.INVALID
+        if not self.match_count:
+            return ValidationStatus.INVALID
+        if self.legacy_count and self.legacy_count == self.occurrence_count:
+            return ValidationStatus.LEGACY
+        return ValidationStatus.VALID
 
     def to_payload(self) -> dict[str, PayloadValue]:
         """Metadata the agent may send to the Core. Contains no raw values."""
@@ -94,6 +106,7 @@ class ColumnFinding:
             "occurrence_count": self.occurrence_count,
             "candidate_count": self.candidate_count,
             "rejected_count": self.rejected_count,
+            "legacy_count": self.legacy_count,
             "sample_size": self.sample_size,
             "confidence": self.confidence,
             "validation_method": self.validation_method,
@@ -109,6 +122,7 @@ class _Tally:
     accepted_rows: int = 0
     accepted: int = 0
     rejected: int = 0
+    legacy: int = 0
     masked_sample: str | None = None
 
 
@@ -120,11 +134,13 @@ def _scan_cell(
     for match in detector.pattern.finditer(text):
         had_candidate = True
         candidate = match.group()
-        if validate(detector.category, candidate) is ValidationStatus.INVALID:
+        status = validate(detector.category, candidate)
+        if status is ValidationStatus.INVALID:
             tally.rejected += 1
             continue
         had_accepted = True
         tally.accepted += 1
+        tally.legacy += status is ValidationStatus.LEGACY
         if keep_masked_sample and tally.masked_sample is None:
             tally.masked_sample = mask_value(detector.category, candidate)
     tally.candidate_rows += had_candidate
@@ -184,6 +200,7 @@ def build_findings(
             validation_method=VALIDATION_METHODS.get(detector.category),
             masked_sample=t.masked_sample,
             detector_version=detector_version_for(detector.category),
+            legacy_count=t.legacy,
         )
         for col_index, column in enumerate(columns)
         for det_index, detector in enumerate(detectors)
