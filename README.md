@@ -7,8 +7,11 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 2, database foundation. Project skeleton, minimal API, PostgreSQL/Redis
-> services, initial schema and migrations exist. Scanning and workflows are not implemented yet.
+> **Status:** Day 3, sampler and pattern detectors. Project skeleton, minimal API,
+> PostgreSQL/Redis services, initial schema and migrations exist. The Scanner Agent can take
+> bounded read-only samples (PostgreSQL, MySQL) and count regex matches for seven
+> personal-data categories. Checksum validation, persistence of findings and workflows are not
+> implemented yet.
 
 ## 2. Main objective
 
@@ -84,7 +87,7 @@ Runs **inside the client's environment**.
 | Package mgmt   | uv                                                          |
 | API            | FastAPI, Uvicorn                                            |
 | Config         | pydantic-settings                                           |
-| Database       | PostgreSQL 18 via SQLAlchemy 2 + psycopg 3, migrations via Alembic |
+| Database       | PostgreSQL 18 via SQLAlchemy 2 + psycopg 3, migrations via Alembic; PyMySQL for MySQL sources |
 | Cache / queue  | Redis 8                                                     |
 | Frontend       | React + TypeScript + Vite                                   |
 | Quality        | pytest, pytest-asyncio, Ruff, mypy                          |
@@ -104,6 +107,8 @@ Runs **inside the client's environment**.
 │   │   └── migrations/   #     Alembic environment + versions/
 │   └── ...               #   connectors, orchestrator, risk, rights, ...
 ├── agent/                # Scanner Agent (Python package, runs in client env)
+│   ├── extractor/        #   read-only samplers (≤ 1,000 rows): PostgreSQL, MySQL
+│   └── classifier/       #   regex detectors (detectors/) + per-column match counter
 ├── console/              # Web console (React + TypeScript + Vite)
 ├── infrastructure/
 │   └── docker/           # Container and compose definitions (later)
@@ -112,8 +117,9 @@ Runs **inside the client's environment**.
 │   ├── integration/
 │   └── corpus/           # SYNTHETIC test data only, never real personal data
 ├── docs/                 # database.md: schema, data rules, audit-log requirements
+│                         # sampling-and-detection.md: sampler + detector usage
 ├── scripts/
-├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8
+├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8 (+ optional MySQL test source)
 ├── alembic.ini           # Alembic config (DB URL comes from settings, not this file)
 ├── .env.example          # Development configuration template
 ├── pyproject.toml        # Python deps + Ruff / pytest / mypy config
@@ -188,7 +194,9 @@ docker compose down          # remove containers and network, KEEP volumes and d
 > unless you intend to wipe all local data.
 
 See [docs/database.md](docs/database.md) for the schema, the personal-data rules and the
-audit-log permission requirements.
+audit-log permission requirements, and
+[docs/sampling-and-detection.md](docs/sampling-and-detection.md) for the Scanner Agent's
+sampler and pattern detectors.
 
 ## 9. Running the backend
 
@@ -211,6 +219,10 @@ uv run pytest -m integration         # integration tests (needs: docker compose 
 Integration tests create and use a separate throwaway database, `discovery_test`, built from
 the Alembic migrations. They never touch the `discovery` database. Override the target
 with `TEST_DATABASE_URL` if needed.
+
+MySQL sampler integration tests need the optional MySQL test source (profile
+`test-sources`) and `TEST_MYSQL_URL`; they are skipped otherwise. See
+[docs/sampling-and-detection.md](docs/sampling-and-detection.md#tests).
 
 Quality checks:
 
