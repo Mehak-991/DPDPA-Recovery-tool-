@@ -114,7 +114,8 @@ PAN_DETECTOR.count(text)  # int
 `PatternMatch.value` is hidden from `repr()`.
 
 **A match is a candidate, not a confirmed identifier.** No checksums are applied yet.
-Aadhaar Verhoeff, card Luhn and the GSTIN check character are planned for Day 4.
+Aadhaar Verhoeff, card Luhn and the GSTIN check character are a separate, later stage: see
+[validation-and-safe-storage.md](validation-and-safe-storage.md).
 Known regex-level overlaps that checksums will resolve:
 
 * The first 12 digits of a space-grouped card (`4111 1111 1111 1111`) have the Aadhaar
@@ -152,7 +153,9 @@ Zero-count pairs are omitted unless `include_zero=True`. Cells are scanned as te
 `dict`/`list`. `None`, `bool`, dates and floats are skipped. Text is truncated to
 100,000 characters per cell.
 
-Day 3 stops at raw counts. Nothing is persisted to `findings` yet.
+`count_matches` gives raw regex counts only. For validated, masked, persistable findings use
+`agent.classifier.findings.build_findings` (see
+[validation-and-safe-storage.md](validation-and-safe-storage.md)).
 
 ## Tests
 

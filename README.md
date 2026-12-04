@@ -7,11 +7,11 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 3, sampler and pattern detectors. Project skeleton, minimal API,
-> PostgreSQL/Redis services, initial schema and migrations exist. The Scanner Agent can take
-> bounded read-only samples (PostgreSQL, MySQL) and count regex matches for seven
-> personal-data categories. Checksum validation, persistence of findings and workflows are not
-> implemented yet.
+> **Status:** Day 4, validators, masking and safe finding storage. Project skeleton, minimal
+> API, PostgreSQL/Redis services, initial schema and migrations exist. The Scanner Agent takes
+> bounded read-only samples (PostgreSQL, MySQL), detects seven personal-data categories,
+> validates Aadhaar (Verhoeff), card numbers (Luhn) and GSTINs (mod-36), and masks values. The
+> Core stores metadata-only findings. Workflows are not implemented yet.
 
 ## 2. Main objective
 
@@ -104,11 +104,12 @@ Runs **inside the client's environment**.
 │   │   ├── base.py       #     declarative Base + UUID/timestamp mixins
 │   │   ├── database.py   #     lazy engine, session factory, get_db dependency
 │   │   ├── models/       #     ORM models (one module per entity)
+│   │   ├── finding_repository.py  # metadata-only finding persistence
 │   │   └── migrations/   #     Alembic environment + versions/
 │   └── ...               #   connectors, orchestrator, risk, rights, ...
 ├── agent/                # Scanner Agent (Python package, runs in client env)
 │   ├── extractor/        #   read-only samplers (≤ 1,000 rows): PostgreSQL, MySQL
-│   └── classifier/       #   regex detectors (detectors/) + per-column match counter
+│   └── classifier/       #   detectors/, validators/, masking, match counter, findings
 ├── console/              # Web console (React + TypeScript + Vite)
 ├── infrastructure/
 │   └── docker/           # Container and compose definitions (later)
@@ -118,6 +119,7 @@ Runs **inside the client's environment**.
 │   └── corpus/           # SYNTHETIC test data only, never real personal data
 ├── docs/                 # database.md: schema, data rules, audit-log requirements
 │                         # sampling-and-detection.md: sampler + detector usage
+│                         # validation-and-safe-storage.md: checksums, masking, storage
 ├── scripts/
 ├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8 (+ optional MySQL test source)
 ├── alembic.ini           # Alembic config (DB URL comes from settings, not this file)
@@ -196,7 +198,9 @@ docker compose down          # remove containers and network, KEEP volumes and d
 See [docs/database.md](docs/database.md) for the schema, the personal-data rules and the
 audit-log permission requirements, and
 [docs/sampling-and-detection.md](docs/sampling-and-detection.md) for the Scanner Agent's
-sampler and pattern detectors.
+sampler and pattern detectors, and
+[docs/validation-and-safe-storage.md](docs/validation-and-safe-storage.md) for checksum
+validation, masking and what may be persisted.
 
 ## 9. Running the backend
 
