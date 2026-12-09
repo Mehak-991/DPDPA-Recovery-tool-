@@ -44,7 +44,11 @@ from agent.connectors.s3.errors import (
     S3ObjectNotFoundError,
 )
 from agent.connectors.s3.formats import format_for_extension, parse_content
-from agent.connectors.s3.log_safety import protect_sdk_debug_logs
+from agent.connectors.s3.log_safety import (
+    attach_redaction_filter,
+    protect_sdk_debug_logs,
+    remember_object_key,
+)
 from agent.connectors.s3.models import (
     ConnectionResult,
     ConnectionStatus,
@@ -135,6 +139,7 @@ class S3Connector:
         self.config = config
         if config.protect_sdk_debug_logs:
             protect_sdk_debug_logs()
+            remember_object_key(config.prefix)
         self._client = ReadOnlyS3Client(client) if client is not None else create_s3_client(config)
 
     # ------------------------------------------------------------------ helpers
@@ -144,11 +149,20 @@ class S3Connector:
         logger.warning("S3 %s: %s", error.code, error)
         raise error from None
 
+    def _guard_logs(self, key: str | None = None) -> None:
+        """Re-attach the SDK log redaction filter (covers loggers botocore created
+        lazily since the last call) and register ``key`` for scrubbing."""
+        if self.config.protect_sdk_debug_logs:
+            attach_redaction_filter()
+            if key:
+                remember_object_key(key)
+
     # ------------------------------------------------------------------ connection
 
     def test_connection(self) -> ConnectionResult:
         """Check that the bucket is reachable with the current credentials."""
         bucket = self.config.bucket
+        self._guard_logs()
         try:
             response = self._client.head_bucket(Bucket=bucket)
         except (ClientError, BotoCoreError) as exc:
@@ -171,6 +185,7 @@ class S3Connector:
         Zero-byte "folder" markers (keys ending in ``/``) are skipped.
         """
         bucket = self.config.bucket
+        self._guard_logs()
         params: dict[str, Any] = {
             "Bucket": bucket,
             "PaginationConfig": {"PageSize": self.config.page_size},
@@ -269,6 +284,7 @@ class S3Connector:
         """``GetObject`` for bytes ``0..limit`` (one byte more than the cap, to detect
         oversize objects even if the listed size is stale). The body read is bounded too,
         so an object is never fully downloaded."""
+        self._guard_logs(key)
         try:
             response = self._client.get_object(
                 Bucket=self.config.bucket, Key=key, Range=f"bytes=0-{limit}"
@@ -305,6 +321,7 @@ class S3Connector:
 
     def security_posture(self) -> BucketSecurityPosture:
         """Region, default encryption and public access block (never raises for AWS errors)."""
+        self._guard_logs()
         return collect_posture(self._client, self.config.bucket)
 
     def plan_incremental_scan_from_store(self, store: LocalSnapshotStore) -> ScanPlan:

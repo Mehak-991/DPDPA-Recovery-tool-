@@ -4,6 +4,7 @@ Source tables are created in a dedicated ``sampler_src`` schema of the throwaway
 ``discovery_test`` database (see conftest.py) and dropped afterwards.
 """
 
+import re
 from collections.abc import Iterator
 from typing import Any
 
@@ -90,12 +91,53 @@ def test_large_table_capped_at_1000(source: Engine) -> None:
 
 
 def test_smaller_limit_and_column_subset(source: Engine) -> None:
-    result = PostgresSampler(source, max_rows=50).sample(
-        "customers", schema=SCHEMA, columns=["email"]
-    )
-    assert result.row_count == 50
+    """Contract of a probabilistic Bernoulli sample, not an exact row count.
+
+    TABLESAMPLE BERNOULLI selects each row independently. With max_rows=50 on 5,000
+    analysed rows the sampler asks for 50 * 1.25 / 5000 = 1.25% (about 62.5 rows on
+    average) and LIMIT 50, so a single sample comes back short about 4% of the time.
+    The guarantees are: never more than max_rows, the right SQL bounds, only the
+    requested column, and genuine, distinct table rows.
+    """
+    limit = 50
+    statements: list[tuple[str, Any]] = []
+
+    def capture(conn: Connection, cursor: Any, statement: str, parameters: Any, *a: Any) -> None:
+        statements.append((statement, parameters))
+
+    sampler = PostgresSampler(source, max_rows=limit)
+    event.listen(source, "before_cursor_execute", capture)
+    try:
+        result = sampler.sample("customers", schema=SCHEMA, columns=["email"])
+    finally:
+        event.remove(source, "before_cursor_execute", capture)
+
+    # Hard cap and shape.
+    assert 0 < result.row_count <= limit
+    assert result.row_limit == limit
     assert result.columns == ("email",)
     assert all(len(row) == 1 for row in result.rows)
+    assert result.method == "postgresql_tablesample_bernoulli"  # no full-table fallback
+    assert not result.table_empty
+
+    # Genuine, distinct rows of the source table.
+    emails = [row[0] for row in result.rows]
+    assert len(set(emails)) == len(emails)
+    assert all(re.fullmatch(r"user(\d+)@example\.com", e) for e in emails)
+    assert all(1 <= int(e[4:].split("@")[0]) <= BIG_ROWS for e in emails)
+
+    # The query requests the documented percentage and LIMIT.
+    [(sql, params)] = [(s, p) for s, p in statements if "TABLESAMPLE BERNOULLI" in s]
+    assert '"email"' in sql and '"phone"' not in sql
+    assert params["limit"] == limit
+    assert params["pct"] == pytest.approx(limit * PostgresSampler.OVERSAMPLE / BIG_ROWS * 100)
+
+    # The cap is normally reached: P(10 consecutive short samples) ~ 0.043**10 ~ 2e-14.
+    counts = [
+        sampler.sample("customers", schema=SCHEMA, columns=["email"]).row_count for _ in range(10)
+    ]
+    assert max(counts) == limit
+    assert all(c <= limit for c in counts)
 
 
 def test_seeded_sample_is_repeatable(source: Engine) -> None:

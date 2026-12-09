@@ -30,7 +30,7 @@ S3ConnectorConfig ──► create_s3_client() ──► ReadOnlyS3Client (allow
 | `change_detection.py`| ETag / last-modified incremental decisions (pure)                  |
 | `posture.py`         | Region, default encryption, public access block (explicit status)  |
 | `snapshot_store.py`  | Durable local, metadata-only incremental-scan snapshots            |
-| `log_safety.py`      | Minimal AWS SDK DEBUG-log protection                               |
+| `log_safety.py`      | SDK log redaction (holds under explicit DEBUG) + level default     |
 | `models.py`          | Result types; `key_ref()` for log-safe object references           |
 | `errors.py`          | `S3ConnectorError` hierarchy                                       |
 
@@ -293,19 +293,32 @@ region) instead of raising.
   error code.
 * **What they never contain:** object keys, content, credentials or raw AWS messages.
   The original exception is not chained.
-* **SDK debug logging** (`log_safety.py`): at DEBUG, `botocore` logs request parameters
-  (including `Key`) and `urllib3.connectionpool` logs request lines
-  (`GET /<key> HTTP/1.1`), so root-level DEBUG would leak object keys. When an
-  `S3Connector` is created (unless `protect_sdk_debug_logs=False` /
-  `S3_PROTECT_SDK_DEBUG_LOGS=false`), `protect_sdk_debug_logs()` applies a minimal policy:
-  * **Scope:** only `botocore` and `urllib3.connectionpool` are touched. Other `urllib3`
-    loggers, `boto3`, the root logger and handlers are not.
-  * **Default loggers only:** a logger is changed only while its level is `NOTSET`, and
-    it is set to `INFO`, so only DEBUG records are suppressed.
-  * **Explicit choices respected:** an explicitly configured level is kept, on the logger
-    or on a child such as `botocore.endpoint`. If it is DEBUG, a one-time warning names
-    the logger.
-  * The call is idempotent. Creating a `ReadOnlyS3Client` has no logging side effect.
+* **SDK logging** (`log_safety.py`). At DEBUG, `botocore` logs request parameters
+  (including `Key`) and response bodies (a listing contains every key), and `urllib3`
+  logs request lines (`GET /<key> HTTP/1.1`) and retry URLs (some at WARNING). Unless
+  `protect_sdk_debug_logs=False` / `S3_PROTECT_SDK_DEBUG_LOGS=false`, the connector
+  applies two layers:
+  1. **Redaction filter, which holds whatever log level is configured.** It is attached
+     to every logger under `botocore`, `boto3`, `s3transfer`,
+     `urllib3.connectionpool` and `urllib3.util.retry`:
+     * **DEBUG records** keep their logger name, level and timestamp, but the message
+       becomes a fixed notice (*"AWS SDK debug output redacted …"*). Arguments,
+       exception text and stack information are dropped. This also applies when DEBUG
+       is set explicitly on these loggers or on the root logger.
+     * **INFO+ records** are kept. Any object key or prefix this agent used (raw or
+       URL-encoded) is replaced by its `key_ref`.
+     * The filter is re-attached before every S3 operation, so loggers botocore creates
+       lazily are covered, and it is attached only once per logger.
+  2. **Level default:** `botocore` and `urllib3.connectionpool` are set to INFO while
+     their level is `NOTSET`, which avoids the cost of building redacted DEBUG records.
+     Explicit levels are kept, and an explicit DEBUG level logs a one-time notice that
+     its output is redacted.
+
+  Not touched: the root logger, handlers, formatters, other `urllib3` loggers and
+  unrelated libraries. Other code in the agent process that uses these SDK loggers also
+  gets redacted DEBUG output; that is deliberate. Creating a `ReadOnlyS3Client` has no
+  logging side effect. The opt-out disables both layers and is meant only for local
+  debugging with synthetic data.
 
 ## Known limitations
 
