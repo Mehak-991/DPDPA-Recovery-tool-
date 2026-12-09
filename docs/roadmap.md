@@ -50,5 +50,9 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   [confidence-scoring-and-evaluation.md](confidence-scoring-and-evaluation.md#formula-selection-weighted-vs-developer-guide)).
 * **Persistence (needs approval).** A migration for `name_hint`, `context_hits`,
   occurrence counts and validation status on `findings`, if they are wanted for audit.
-* **End to end.** Scan orchestration, agent-to-Core transport with authentication, and
-  console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).
+* **Connector architecture (Day 7, done).** Common contract, capability model and
+  explicit registry for PostgreSQL, MySQL and S3 ([connector-architecture.md](connector-architecture.md)).
+  Still pending for databases: streaming, incremental change detection and security
+  posture (not implemented; capability flags say so).
+* **End to end.** Scan orchestration (driving connectors through the registry),
+  agent-to-Core transport with authentication, and console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).
