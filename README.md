@@ -7,13 +7,13 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 5, confidence scoring and seeded evaluation (end of week 1). Project
-> skeleton, minimal API, PostgreSQL/Redis services, initial schema and migrations exist. The
-> Scanner Agent takes bounded read-only samples (PostgreSQL, MySQL), detects seven
-> personal-data categories, validates Aadhaar (Verhoeff), card numbers (Luhn) and GSTINs
-> (mod-36, current/legacy state codes), masks values, scores each field and routes it to
-> confirm/review/drop. The Core stores metadata-only findings. A seeded synthetic corpus
-> measures precision and recall. Workflows are not implemented yet; see
+> **Status:** Day 6, Amazon S3 connector (week 2). Project skeleton, minimal API,
+> PostgreSQL/Redis services, initial schema and migrations exist. The Scanner Agent takes
+> bounded read-only samples from PostgreSQL, MySQL and Amazon S3 (CSV/JSON/TXT objects,
+> 5 MiB per object by default, incremental ETag/last-modified scanning, bucket security
+> posture). It detects seven personal-data categories, validates Aadhaar, card and
+> GSTIN checksums, masks values, scores each field and routes it to confirm/review/drop.
+> The Core stores metadata-only findings. Workflows are not implemented yet; see
 > [docs/week1-demo-note.md](docs/week1-demo-note.md) and [docs/roadmap.md](docs/roadmap.md).
 
 ## 2. Main objective
@@ -90,7 +90,7 @@ Runs **inside the client's environment**.
 | Package mgmt   | uv                                                          |
 | API            | FastAPI, Uvicorn                                            |
 | Config         | pydantic-settings                                           |
-| Database       | PostgreSQL 18 via SQLAlchemy 2 + psycopg 3, migrations via Alembic; PyMySQL for MySQL sources |
+| Database       | PostgreSQL 18 via SQLAlchemy 2 + psycopg 3, migrations via Alembic; PyMySQL for MySQL sources; boto3 for Amazon S3 |
 | Cache / queue  | Redis 8                                                     |
 | Frontend       | React + TypeScript + Vite                                   |
 | Quality        | pytest, pytest-asyncio, Ruff, mypy                          |
@@ -112,6 +112,7 @@ Runs **inside the client's environment**.
 │   └── ...               #   connectors, orchestrator, risk, rights, ...
 ├── agent/                # Scanner Agent (Python package, runs in client env)
 │   ├── extractor/        #   read-only samplers (≤ 1,000 rows): PostgreSQL, MySQL
+│   ├── connectors/s3/    #   read-only Amazon S3 connector (boto3)
 │   ├── classifier/       #   detectors/, validators/, masking, context, scoring, findings
 │   └── evaluation/       #   seeded corpus, ground truth, seeding, metrics, baseline report
 ├── console/              # Web console (React + TypeScript + Vite)
@@ -125,7 +126,7 @@ Runs **inside the client's environment**.
 │                         # sampling-and-detection.md: sampler + detector usage
 │                         # validation-and-safe-storage.md: checksums, masking, storage
 │                         # confidence-scoring-and-evaluation.md, evaluation/day5-baseline.md
-│                         # week1-demo-note.md
+│                         # week1-demo-note.md, roadmap.md, s3-connector.md
 ├── scripts/
 ├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8 (+ optional MySQL test source)
 ├── alembic.ini           # Alembic config (DB URL comes from settings, not this file)
@@ -209,7 +210,8 @@ sampler and pattern detectors, and
 validation, masking and what may be persisted, and
 [docs/confidence-scoring-and-evaluation.md](docs/confidence-scoring-and-evaluation.md) for
 confidence scoring, routing and the seeded precision/recall evaluation
-(`uv run python -m agent.evaluation baseline`).
+(`uv run python -m agent.evaluation baseline`), and
+[docs/s3-connector.md](docs/s3-connector.md) for the read-only Amazon S3 connector.
 
 ## 9. Running the backend
 

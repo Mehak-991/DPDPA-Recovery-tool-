@@ -23,7 +23,7 @@ against the guide's corpus checklist:
 | Guardian fields                          | **Pending** | needs a guardian/parent field classifier (DPDPA s.9 children's data) |
 | PostgreSQL                               | Covered     | seeded, sampled and evaluated in `discovery_test` |
 | MySQL                                    | Covered     | seeded, sampled and evaluated in `sampler_test` |
-| S3 objects                               | **Pending** | no object-store connector yet |
+| S3 objects                               | **Pending** | connector implemented (Day 6, [s3-connector.md](s3-connector.md)); synthetic S3 objects not yet part of the seeded evaluation corpus |
 | Log files                                | **Pending** | no file/log connector or line-oriented extraction yet |
 | Scanned PDFs                             | **Pending** | needs document extraction and OCR |
 
@@ -36,9 +36,11 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   bounds), age derivation, under-18 flagging and guardian-field detection. Corpus
   additions: DOB columns, minors' rows linked to guardian fields, date look-alikes
   (transaction dates, expiry dates).
-* **Unstructured and file sources.** Connectors for S3 objects and log files, with
-  bounded sampling (bytes/lines) on the same read-only, no-raw-retention principles.
-  Corpus additions: synthetic objects and log lines.
+* **Unstructured and file sources.** The read-only S3 connector exists (Day 6). Still
+  pending: a log-file connector, S3 objects in the seeded evaluation corpus, and a full
+  S3 exposure assessment (bucket policy status, ACLs, account-level block). Incremental
+  snapshots persist locally on the agent host; central persistence would need
+  `data_assets` columns and approval. Corpus additions: synthetic objects and log lines.
 * **Scanned documents.** PDF text extraction and OCR, plus synthetic scanned-PDF
   fixtures.
 * **Corpus depth.** IFSC and mobile negatives, more generic-named and free-text fields

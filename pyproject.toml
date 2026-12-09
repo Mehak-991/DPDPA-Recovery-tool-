@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.20.1",
+    "boto3>=1.40",
     "fastapi>=0.165.0",
     "psycopg[binary]>=3.3.9",
     "pydantic-settings>=2.16.3",
@@ -76,6 +77,12 @@ python_version = "3.12"
 strict = true
 packages = ["backend", "agent"]
 plugins = ["pydantic.mypy"]
+
+# boto3/botocore ship without type information (no py.typed). Only these third-party
+# modules are treated as untyped; all project code stays under strict checking.
+[[tool.mypy.overrides]]
+module = ["boto3", "boto3.*", "botocore", "botocore.*"]
+ignore_missing_imports = true
 
 [dependency-groups]
 dev = [
