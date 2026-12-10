@@ -54,5 +54,10 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   explicit registry for PostgreSQL, MySQL and S3 ([connector-architecture.md](connector-architecture.md)).
   Still pending for databases: streaming, incremental change detection and security
   posture (not implemented; capability flags say so).
-* **End to end.** Scan orchestration (driving connectors through the registry),
+* **Scan orchestrator (Day 8, lifecycle done).** State machine, lifecycle service with
+  row-locked transitions, audited events and in-process progress
+  ([scan-orchestrator.md](scan-orchestrator.md)). Still pending: API routes, dispatch
+  (scheduler, Celery/Redis workers), agent-to-Core reporting, heartbeats, persisted
+  progress, and optionally a `scans.failure_category` column (migration, approval).
+* **End to end.** Driving connectors through the registry from dispatched scans,
   agent-to-Core transport with authentication, and console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).

@@ -7,15 +7,13 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 7, common connector architecture. Project skeleton, minimal API,
-> PostgreSQL/Redis services, initial schema and migrations exist. The Scanner Agent reads
-> PostgreSQL, MySQL and Amazon S3 through one connector contract with a capability model
-> and an explicit registry. Sampling is bounded and read-only; S3 adds incremental
-> scanning and bucket posture. The agent detects seven personal-data categories,
-> validates Aadhaar, card and GSTIN checksums, masks values, scores each field and routes
-> it to confirm/review/drop. The Core stores metadata-only findings. Workflows are not
-> implemented yet; see [docs/week1-demo-note.md](docs/week1-demo-note.md) and
-> [docs/roadmap.md](docs/roadmap.md).
+> **Status:** Day 8, scan orchestrator lifecycle. Project skeleton, minimal API,
+> PostgreSQL/Redis services, initial schema and migrations exist. The Core manages scan
+> lifecycles (state machine, row-locked transitions, audit events, progress). The
+> Scanner Agent reads PostgreSQL, MySQL and Amazon S3 through one connector contract,
+> detects seven personal-data categories, validates checksums, masks values, scores
+> fields and routes them to confirm/review/drop. Dispatch, workers and workflows are not
+> implemented yet; see [docs/roadmap.md](docs/roadmap.md).
 
 ## 2. Main objective
 
@@ -104,6 +102,7 @@ Runs **inside the client's environment**.
 ├── backend/              # Central Discovery Core (Python package)
 │   ├── api/              #   FastAPI app (main.py) and routes
 │   ├── common/           #   settings (config.py) and shared utilities
+│   ├── orchestrator/     #   scan state machine, lifecycle service, progress, audit
 │   ├── store/            #   database layer
 │   │   ├── base.py       #     declarative Base + UUID/timestamp mixins
 │   │   ├── database.py   #     lazy engine, session factory, get_db dependency
@@ -129,7 +128,7 @@ Runs **inside the client's environment**.
 │                         # validation-and-safe-storage.md: checksums, masking, storage
 │                         # confidence-scoring-and-evaluation.md, evaluation/day5-baseline.md
 │                         # week1-demo-note.md, roadmap.md, s3-connector.md,
-│                         # connector-architecture.md
+│                         # connector-architecture.md, scan-orchestrator.md
 ├── scripts/
 ├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8 (+ optional MySQL test source)
 ├── alembic.ini           # Alembic config (DB URL comes from settings, not this file)
@@ -216,7 +215,8 @@ confidence scoring, routing and the seeded precision/recall evaluation
 (`uv run python -m agent.evaluation baseline`), and
 [docs/s3-connector.md](docs/s3-connector.md) for the read-only Amazon S3 connector, and
 [docs/connector-architecture.md](docs/connector-architecture.md) for the common connector
-contract, capabilities and registry.
+contract, capabilities and registry, and
+[docs/scan-orchestrator.md](docs/scan-orchestrator.md) for the scan lifecycle.
 
 ## 9. Running the backend
 
