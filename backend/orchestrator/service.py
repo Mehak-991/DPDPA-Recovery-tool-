@@ -29,7 +29,6 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from enum import StrEnum
 from typing import Any, Final
 
 from sqlalchemy import select, text
@@ -46,6 +45,7 @@ from backend.orchestrator.errors import (
 from backend.orchestrator.progress import InMemoryProgressStore, ScanProgress
 from backend.orchestrator.state_machine import INITIAL_STATE, ScanEvent, plan_transition
 from backend.store.models import AuditLog, DataSource, Scan, ScanStatus, Tenant
+from backend.store.models.enums import FailureCategory  # re-exported (moved from here)
 
 # Source types the Scanner Agent can scan (must match agent.connectors.registry; a test
 # enforces it). The Core does not import agent code: the trust zones stay separate.
@@ -63,28 +63,6 @@ DEFAULT_LOCK_TIMEOUT_MS: Final = 5000
 
 _ACTOR_RE: Final = re.compile(r"[A-Za-z0-9_.:@+-]{1,255}", re.ASCII)
 _DETAIL_CODE_RE: Final = re.compile(r"[A-Za-z0-9_.:-]{1,64}", re.ASCII)
-
-
-class FailureCategory(StrEnum):
-    """Safe, enumerated failure reasons. Never free text or raw error messages.
-
-    The first nine mirror the Scanner Agent's connector error categories
-    (``agent.connectors.errors.ErrorCategory``) so agent failures map one-to-one.
-    """
-
-    CONFIGURATION = "configuration"
-    CONNECTION = "connection"
-    AUTHENTICATION = "authentication"
-    AUTHORIZATION = "authorization"
-    NOT_FOUND = "not_found"
-    ASSET_DISCOVERY = "asset_discovery"
-    SCHEMA_DISCOVERY = "schema_discovery"
-    SAMPLING = "sampling"
-    UNSUPPORTED_OPERATION = "unsupported_operation"
-    DISPATCH = "dispatch"
-    TIMEOUT = "timeout"
-    AGENT_ERROR = "agent_error"
-    INTERNAL = "internal"
 
 
 @dataclass(frozen=True, slots=True)
