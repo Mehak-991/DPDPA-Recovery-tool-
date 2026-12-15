@@ -333,32 +333,75 @@ class ScanTaskService:
         clean = validate_parameters(kind, parameters)
         with self._transaction() as session:
             scan = self._scan(session, scan_id, tenant_id)
-            if scan.status not in repo.OPEN_SCAN_STATES:
-                raise InvalidTaskConfigurationError(
-                    f"Cannot add tasks to a {scan.status.value} scan"
-                )
-            task = ScanTask(
-                id=uuid.uuid4(),
-                tenant_id=tenant_id,
-                scan_id=scan_id,
-                task_type=kind,
-                status=TaskStatus.PENDING,
+            task = self._insert_task(
+                session,
+                scan,
+                kind,
+                actor,
                 priority=priority,
                 max_attempts=max_attempts,
-                attempt_count=0,
                 parameters=clean,
             )
-            session.add(task)
-            session.flush()
-            session.refresh(task)
-            self._audit(
-                session,
-                task,
-                TASK_AUDIT_ACTIONS["create"],
-                actor,
-                {"priority": priority, "parameter_keys": sorted(clean)},
-            )
             return _view(task)
+
+    # Session-aware internals. They run inside a caller-owned transaction and never
+    # commit, so a coordinator can combine them with scan changes atomically
+    # (``backend.orchestrator.coordinator``). Inputs must already be validated.
+
+    def _insert_task(
+        self,
+        session: Session,
+        scan: Scan,
+        kind: TaskType,
+        actor: str,
+        *,
+        priority: int,
+        max_attempts: int,
+        parameters: dict[str, Any],
+        audit_extra: Mapping[str, Any] | None = None,
+    ) -> ScanTask:
+        """Insert a ``pending`` task for ``scan`` (already loaded for the caller's tenant)
+        with its ``task.created`` audit event. ``parameters`` must come from
+        :func:`validate_parameters`."""
+        if scan.status not in repo.OPEN_SCAN_STATES:
+            raise InvalidTaskConfigurationError(f"Cannot add tasks to a {scan.status.value} scan")
+        task = ScanTask(
+            id=uuid.uuid4(),
+            tenant_id=scan.tenant_id,
+            scan_id=scan.id,
+            task_type=kind,
+            status=TaskStatus.PENDING,
+            priority=priority,
+            max_attempts=max_attempts,
+            attempt_count=0,
+            parameters=parameters,
+        )
+        session.add(task)
+        session.flush()
+        session.refresh(task)
+        self._audit(
+            session,
+            task,
+            TASK_AUDIT_ACTIONS["create"],
+            actor,
+            {"priority": priority, "parameter_keys": sorted(parameters), **(audit_extra or {})},
+        )
+        return task
+
+    def _cancel_open_in(
+        self,
+        session: Session,
+        scan_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        actor: str,
+        audit_extra: Mapping[str, Any] | None = None,
+    ) -> list[TaskView]:
+        """Lock and cancel every pending/claimed/running task of a scan (no commit).
+        Completed, failed and cancelled tasks are not touched."""
+        return [
+            self._apply(session, task, TaskEvent.CANCEL, actor, audit_extra)
+            for task in repo.lock_open_tasks(session, scan_id, tenant_id)
+        ]
 
     def assign_task(
         self, task_id: uuid.UUID, *, tenant_id: uuid.UUID, agent_id: str, actor: str
@@ -409,10 +452,7 @@ class ScanTaskService:
         with self._transaction() as session:
             if repo.get_scan(session, scan_id, tenant_id) is None:
                 raise ScanNotFoundError(f"Scan {scan_id} not found")
-            return [
-                self._apply(session, task, TaskEvent.CANCEL, actor)
-                for task in repo.lock_open_tasks(session, scan_id, tenant_id)
-            ]
+            return self._cancel_open_in(session, scan_id, tenant_id, actor)
 
     def retry_task(
         self,
@@ -588,13 +628,24 @@ class ScanTaskService:
             )
 
     def complete_task(self, task_id: uuid.UUID, *, tenant_id: uuid.UUID, agent_id: str) -> TaskView:
-        """``running → completed`` by the holder. Repeating it is idempotent."""
+        """``running → completed`` by the holder. Repeating it is idempotent.
+
+        The scan must still be running: a task cannot complete after its scan was
+        cancelled (or otherwise finished)."""
         task_id = _require_uuid("task_id", task_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
         with self._transaction() as session:
             task = self._locked_task(session, task_id, tenant_id)
             self._require_owner(task, agent_id)
+            if task.status is TaskStatus.RUNNING:
+                scan = self._scan(session, task.scan_id, tenant_id)
+                if scan.status is not ScanStatus.RUNNING:
+                    raise InvalidTaskTransitionError(
+                        task.status.value,
+                        TaskStatus.COMPLETED.value,
+                        f"Cannot complete a task while its scan is {scan.status.value}",
+                    )
             return self._apply(
                 session, task, TaskEvent.COMPLETE, f"agent:{agent_id}", {"agent_id": agent_id}
             )

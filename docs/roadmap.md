@@ -63,7 +63,11 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   `6d821c26bb0a`), task state machine, tenant-scoped claim/start/complete/fail/cancel/
   release/retry with row locks and `SKIP LOCKED` claiming, audited
   ([scan-tasks.md](scan-tasks.md)). Still pending: agent API and authentication, task
-  execution, automatic retries, heartbeats/lease timeouts, and linking scan and task
-  lifecycles.
+  execution, automatic retries and heartbeats/lease timeouts.
+* **Scan-to-task coordination (Day 10, done).** `ScanTaskCoordinator` creates each
+  scan's initial `discover_assets` task and cascades scan cancellation to open tasks, in
+  one transaction with the scan change and audit events; no migration
+  ([scan-task-coordination.md](scan-task-coordination.md)). Still pending: creating later
+  pipeline stages from discovery results, and task-aware scan completion.
 * **End to end.** Driving connectors through the registry from dispatched scans,
   agent-to-Core transport with authentication, and console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).

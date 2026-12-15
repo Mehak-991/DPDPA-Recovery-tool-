@@ -102,7 +102,7 @@ messages).
 | `claim_task(..., agent_id)` | agent | `pending`, not reserved for another agent, retry time reached, scan open. A repeat by the holder is idempotent; another agent gets `TaskAlreadyClaimedError` |
 | `claim_next_task(tenant_id, agent_id, task_types=, scan_id=)` | agent | highest priority first, claimable task via `FOR UPDATE SKIP LOCKED`; `None` if nothing is available |
 | `start_task(..., agent_id)` | holder | `claimed → running`; **scan must be running**; `attempt_count += 1` (never above `max_attempts`) |
-| `complete_task`, `fail_task(category, failure_code)` | holder | `running` → final; failure input enumerated or short-code only |
+| `complete_task`, `fail_task(category, failure_code)` | holder | `running` → final; failure input enumerated or short-code only. Since Day 10, `complete_task` also requires the scan to be `running` |
 | `release_task(..., agent_id)` | holder | `claimed → pending`; clears agent and reservation; consumes no attempt |
 | `cancel_task`, `cancel_open_tasks(scan_id)` | operator | pending/claimed/running → `cancelled` |
 | `retry_task(..., actor, retry_at=None)` | operator | `failed` only, attempts left, scan open. `retry_at` is timezone-aware and at most 30 days ahead (`None` = immediately). Keeps the last failure category and code |
@@ -172,7 +172,8 @@ The existing append-only audit protection is unchanged.
   work.
 * **No execution, no automatic retries, no heartbeat or lease timeout:** a task whose
   agent disappears stays `claimed` / `running` until it is released or cancelled.
-* **Scan and task lifecycles are not yet linked automatically.** For example, completing
-  a scan doesn't check its tasks, and cancelling a scan doesn't cancel them; call
-  `cancel_open_tasks`.
+* **Scan and task lifecycles are linked through `ScanTaskCoordinator` (Day 10,
+  [scan-task-coordination.md](scan-task-coordination.md)).** It creates initial tasks and
+  cascades cancellation atomically. Completing a scan still doesn't check its tasks, and
+  the scan-only `ScanLifecycleService.cancel_scan` doesn't cancel them.
 * **Releasing a reserved task clears the reservation.**

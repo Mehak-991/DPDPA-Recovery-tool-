@@ -7,9 +7,10 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 9, scan task management foundation. Project skeleton, minimal API,
+> **Status:** Day 10, scan-to-task integration. Project skeleton, minimal API,
 > PostgreSQL/Redis services, schema and migrations exist. The Core manages scan
-> lifecycles and persistent scan tasks (claiming, retries, audit; no execution yet). The
+> lifecycles and persistent scan tasks (claiming, retries, audit; no execution yet), and
+> creates and cancels a scan's tasks atomically with the scan. The
 > Scanner Agent reads PostgreSQL, MySQL and Amazon S3 through one connector contract,
 > detects seven personal-data categories, validates checksums, masks values, scores
 > fields and routes them to confirm/review/drop. Dispatch, workers and workflows are not
@@ -102,7 +103,7 @@ Runs **inside the client's environment**.
 ├── backend/              # Central Discovery Core (Python package)
 │   ├── api/              #   FastAPI app (main.py) and routes
 │   ├── common/           #   settings (config.py) and shared utilities
-│   ├── orchestrator/     #   scan + task state machines, lifecycle/task services, progress
+│   ├── orchestrator/     #   scan + task state machines, services, coordinator, progress
 │   ├── store/            #   database layer
 │   │   ├── base.py       #     declarative Base + UUID/timestamp mixins
 │   │   ├── database.py   #     lazy engine, session factory, get_db dependency
@@ -128,7 +129,8 @@ Runs **inside the client's environment**.
 │                         # validation-and-safe-storage.md: checksums, masking, storage
 │                         # confidence-scoring-and-evaluation.md, evaluation/day5-baseline.md
 │                         # week1-demo-note.md, roadmap.md, s3-connector.md,
-│                         # connector-architecture.md, scan-orchestrator.md, scan-tasks.md
+│                         # connector-architecture.md, scan-orchestrator.md, scan-tasks.md,
+│                         # scan-task-coordination.md
 ├── scripts/
 ├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8 (+ optional MySQL test source)
 ├── alembic.ini           # Alembic config (DB URL comes from settings, not this file)
@@ -217,7 +219,8 @@ confidence scoring, routing and the seeded precision/recall evaluation
 [docs/connector-architecture.md](docs/connector-architecture.md) for the common connector
 contract, capabilities and registry, and
 [docs/scan-orchestrator.md](docs/scan-orchestrator.md) for the scan lifecycle, and
-[docs/scan-tasks.md](docs/scan-tasks.md) for scan tasks.
+[docs/scan-tasks.md](docs/scan-tasks.md) for scan tasks, and
+[docs/scan-task-coordination.md](docs/scan-task-coordination.md) for scan-to-task coordination.
 
 ## 9. Running the backend
 

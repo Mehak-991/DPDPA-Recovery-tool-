@@ -4,6 +4,12 @@ Core-side only. It never connects to client data sources and never handles sampl
 content; that is the Scanner Agent's job.
 """
 
+from backend.orchestrator.coordinator import (
+    INITIAL_TASK_PLAN,
+    CoordinatedScanView,
+    InitialTaskSpec,
+    ScanTaskCoordinator,
+)
 from backend.orchestrator.errors import (
     CancellationNotPermittedError,
     InvalidProgressUpdateError,
@@ -46,12 +52,15 @@ from backend.orchestrator.task_state_machine import TaskEvent, plan_task_transit
 from backend.store.models.enums import FailureCategory, TaskStatus, TaskType
 
 __all__ = [
+    "INITIAL_TASK_PLAN",
     "SUPPORTED_SOURCE_TYPES",
     "TERMINAL_STATES",
     "TRANSITIONS",
     "CancellationNotPermittedError",
+    "CoordinatedScanView",
     "FailureCategory",
     "InMemoryProgressStore",
+    "InitialTaskSpec",
     "InvalidProgressUpdateError",
     "InvalidScanConfigurationError",
     "InvalidStateTransitionError",
@@ -68,6 +77,7 @@ __all__ = [
     "ScanProgress",
     "ScanStage",
     "ScanStatusView",
+    "ScanTaskCoordinator",
     "ScanTaskService",
     "TaskAlreadyClaimedError",
     "TaskEvent",

@@ -238,39 +238,101 @@ class ScanLifecycleService:
         source_id = _require_uuid("source_id", source_id)
         actor = _require_actor(actor)
         with self._transaction() as session:
-            if session.get(Tenant, tenant_id) is None:
-                raise InvalidScanConfigurationError(f"Tenant {tenant_id} not found")
-            source = session.get(DataSource, source_id)
-            if source is None:
-                raise InvalidScanConfigurationError(f"Data source {source_id} not found")
-            if source.tenant_id != tenant_id:
-                raise TenantSourceMismatchError(
-                    f"Data source {source_id} does not belong to tenant {tenant_id}"
-                )
-            source_type = source.type.strip().lower()
-            if source_type not in SUPPORTED_SOURCE_TYPES:
-                raise InvalidScanConfigurationError(
-                    f"Data source type is not supported by the Scanner Agent "
-                    f"(supported: {', '.join(sorted(SUPPORTED_SOURCE_TYPES))})"
-                )
-            scan = Scan(
-                id=uuid.uuid4(), tenant_id=tenant_id, source_id=source_id, status=INITIAL_STATE
-            )
-            session.add(scan)
-            session.flush()
-            session.refresh(scan)  # server-side created_at
-            self._audit(
-                session,
-                scan,
-                AUDIT_ACTIONS["create"],
-                actor,
-                {
-                    "source_id": str(source_id),
-                    "source_type": source_type,
-                    "to_status": scan.status.value,
-                },
-            )
+            scan = self._create_in(session, tenant_id=tenant_id, source_id=source_id, actor=actor)
             return self._view(session, scan)
+
+    # Session-aware internals. They run inside a caller-owned transaction and never
+    # commit, so a coordinator can combine them with task changes atomically
+    # (``backend.orchestrator.coordinator``). Inputs must already be validated.
+
+    @staticmethod
+    def _require_source(session: Session, tenant_id: uuid.UUID, source_id: uuid.UUID) -> str:
+        """Check that the source exists, belongs to ``tenant_id`` and is supported.
+
+        Returns its normalised source type.
+        """
+        source = session.get(DataSource, source_id)
+        if source is None:
+            raise InvalidScanConfigurationError(f"Data source {source_id} not found")
+        if source.tenant_id != tenant_id:
+            raise TenantSourceMismatchError(
+                f"Data source {source_id} does not belong to tenant {tenant_id}"
+            )
+        source_type = source.type.strip().lower()
+        if source_type not in SUPPORTED_SOURCE_TYPES:
+            raise InvalidScanConfigurationError(
+                f"Data source type is not supported by the Scanner Agent "
+                f"(supported: {', '.join(sorted(SUPPORTED_SOURCE_TYPES))})"
+            )
+        return source_type
+
+    def _create_in(
+        self, session: Session, *, tenant_id: uuid.UUID, source_id: uuid.UUID, actor: str
+    ) -> Scan:
+        """Insert a ``pending`` scan and its ``scan.created`` audit event (no commit)."""
+        if session.get(Tenant, tenant_id) is None:
+            raise InvalidScanConfigurationError(f"Tenant {tenant_id} not found")
+        source_type = self._require_source(session, tenant_id, source_id)
+        scan = Scan(id=uuid.uuid4(), tenant_id=tenant_id, source_id=source_id, status=INITIAL_STATE)
+        session.add(scan)
+        session.flush()
+        session.refresh(scan)  # server-side created_at
+        self._audit(
+            session,
+            scan,
+            AUDIT_ACTIONS["create"],
+            actor,
+            {
+                "source_id": str(source_id),
+                "source_type": source_type,
+                "to_status": scan.status.value,
+            },
+        )
+        return scan
+
+    def _apply_transition(
+        self,
+        session: Session,
+        scan: Scan,
+        event: ScanEvent,
+        actor: str,
+        *,
+        failure_category: FailureCategory | None = None,
+        detail_code: str | None = None,
+    ) -> bool:
+        """Apply ``event`` to a scan locked by the caller, with its audit event (no
+        commit). Returns ``False`` for an idempotent repeat (nothing written).
+
+        Raises the state machine's :class:`InvalidStateTransitionError` subclasses.
+        """
+        transition = plan_transition(scan.status, event)
+        if not transition.changed:  # idempotent repeat: no write, no audit
+            return False
+
+        now = self._now()
+        if transition.target is ScanStatus.RUNNING:
+            scan.started_at = max(now, scan.created_at)
+        else:  # terminal: completed_at is the time the scan reached its final state
+            floor = scan.started_at or scan.created_at
+            scan.completed_at = max(now, floor)
+        scan.status = transition.target
+
+        metadata: dict[str, Any] = {
+            "source_id": str(scan.source_id),
+            "from_status": transition.current.value,
+            "to_status": transition.target.value,
+        }
+        if failure_category is not None:
+            metadata["failure_category"] = failure_category.value
+        if detail_code is not None:
+            metadata["detail_code"] = detail_code
+        if transition.target is ScanStatus.COMPLETED:
+            source = session.get(DataSource, scan.source_id)
+            if source is not None:
+                source.last_scan_at = scan.completed_at
+        self._audit(session, scan, AUDIT_ACTIONS[event], actor, metadata)
+        session.flush()
+        return True
 
     def _transition(
         self,
@@ -287,33 +349,16 @@ class ScanLifecycleService:
         actor = _require_actor(actor)
         with self._transaction() as session:
             scan = self._load(session, scan_id, tenant_id, lock=True)
-            transition = plan_transition(scan.status, event)
-            if not transition.changed:  # idempotent repeat: no write, no audit
+            changed = self._apply_transition(
+                session,
+                scan,
+                event,
+                actor,
+                failure_category=failure_category,
+                detail_code=detail_code,
+            )
+            if not changed:
                 return self._view(session, scan, changed=False)
-
-            now = self._now()
-            if transition.target is ScanStatus.RUNNING:
-                scan.started_at = max(now, scan.created_at)
-            else:  # terminal: completed_at is the time the scan reached its final state
-                floor = scan.started_at or scan.created_at
-                scan.completed_at = max(now, floor)
-            scan.status = transition.target
-
-            metadata: dict[str, Any] = {
-                "source_id": str(scan.source_id),
-                "from_status": transition.current.value,
-                "to_status": transition.target.value,
-            }
-            if failure_category is not None:
-                metadata["failure_category"] = failure_category.value
-            if detail_code is not None:
-                metadata["detail_code"] = detail_code
-            if transition.target is ScanStatus.COMPLETED:
-                source = session.get(DataSource, scan.source_id)
-                if source is not None:
-                    source.last_scan_at = scan.completed_at
-            self._audit(session, scan, AUDIT_ACTIONS[event], actor, metadata)
-            session.flush()
             return self._view(session, scan, failure_category=failure_category)
 
     def start_scan(self, scan_id: uuid.UUID, *, tenant_id: uuid.UUID, actor: str) -> ScanStatusView:
