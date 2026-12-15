@@ -174,8 +174,8 @@ only.
 * **Failure category lives only in the audit log:** querying failed scans by category
   needs the audit table, or a future `scans.failure_category` column (a migration needing
   approval).
-* **No scan-level retry:** a failed scan stays failed, and a new scan is created to
-  retry. Task-level attempts and retries exist since Day 9 ([scan-tasks.md](scan-tasks.md)).
+* **No retry or attempt model:** a failed scan stays failed, and a new scan is created to
+  retry.
 * **No staleness handling:** a scan whose agent disappears stays `running` until it is
   cancelled; heartbeats and timeouts are planned.
 

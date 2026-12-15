@@ -15,7 +15,6 @@ from backend.store.models import (
     Field,
     Finding,
     Scan,
-    ScanTask,
     Tenant,
 )
 from backend.store.models.audit_log import _reject_mutation
@@ -28,9 +27,8 @@ EXPECTED_TABLES = {
     "fields",
     "findings",
     "audit_log",
-    "scan_tasks",
 }
-ALL_MODELS = [Tenant, DataSource, Scan, DataAsset, Field, Finding, AuditLog, ScanTask]
+ALL_MODELS = [Tenant, DataSource, Scan, DataAsset, Field, Finding, AuditLog]
 
 
 def _table(model: type[Base]) -> Table:

@@ -59,11 +59,5 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   ([scan-orchestrator.md](scan-orchestrator.md)). Still pending: API routes, dispatch
   (scheduler, Celery/Redis workers), agent-to-Core reporting, heartbeats, persisted
   progress, and optionally a `scans.failure_category` column (migration, approval).
-* **Scan tasks (Day 9, foundation done).** Persistent `scan_tasks` (migration
-  `6d821c26bb0a`), task state machine, tenant-scoped claim/start/complete/fail/cancel/
-  release/retry with row locks and `SKIP LOCKED` claiming, audited
-  ([scan-tasks.md](scan-tasks.md)). Still pending: agent API and authentication, task
-  execution, automatic retries, heartbeats/lease timeouts, and linking scan and task
-  lifecycles.
 * **End to end.** Driving connectors through the registry from dispatched scans,
   agent-to-Core transport with authentication, and console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).

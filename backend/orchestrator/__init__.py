@@ -9,19 +9,11 @@ from backend.orchestrator.errors import (
     InvalidProgressUpdateError,
     InvalidScanConfigurationError,
     InvalidStateTransitionError,
-    InvalidTaskConfigurationError,
-    InvalidTaskTransitionError,
     OrchestratorError,
     ScanAlreadyCompletedError,
     ScanAlreadyRunningError,
     ScanNotFoundError,
     ScanPersistenceError,
-    TaskAlreadyClaimedError,
-    TaskNotFoundError,
-    TaskNotOwnedError,
-    TaskNotReadyError,
-    TaskRetryLimitReachedError,
-    TaskRetryNotAllowedError,
     TenantSourceMismatchError,
 )
 from backend.orchestrator.progress import (
@@ -32,6 +24,7 @@ from backend.orchestrator.progress import (
 )
 from backend.orchestrator.service import (
     SUPPORTED_SOURCE_TYPES,
+    FailureCategory,
     ScanLifecycleService,
     ScanStatusView,
 )
@@ -41,9 +34,6 @@ from backend.orchestrator.state_machine import (
     ScanEvent,
     plan_transition,
 )
-from backend.orchestrator.task_service import ScanTaskService, TaskView
-from backend.orchestrator.task_state_machine import TaskEvent, plan_task_transition
-from backend.store.models.enums import FailureCategory, TaskStatus, TaskType
 
 __all__ = [
     "SUPPORTED_SOURCE_TYPES",
@@ -55,8 +45,6 @@ __all__ = [
     "InvalidProgressUpdateError",
     "InvalidScanConfigurationError",
     "InvalidStateTransitionError",
-    "InvalidTaskConfigurationError",
-    "InvalidTaskTransitionError",
     "OrchestratorError",
     "ProgressTracker",
     "ScanAlreadyCompletedError",
@@ -68,18 +56,6 @@ __all__ = [
     "ScanProgress",
     "ScanStage",
     "ScanStatusView",
-    "ScanTaskService",
-    "TaskAlreadyClaimedError",
-    "TaskEvent",
-    "TaskNotFoundError",
-    "TaskNotOwnedError",
-    "TaskNotReadyError",
-    "TaskRetryLimitReachedError",
-    "TaskRetryNotAllowedError",
-    "TaskStatus",
-    "TaskType",
-    "TaskView",
     "TenantSourceMismatchError",
-    "plan_task_transition",
     "plan_transition",
 ]
