@@ -1,0 +1,178 @@
+# Scan tasks (Central Discovery Core)
+
+A scan is split into **tasks**: units of work that Scanner Agents claim and report on.
+Day 9 adds the persistent task model, its state machine, and a tenant-scoped service
+for creating, assigning, claiming, running, failing, cancelling, releasing and retrying
+tasks. **Nothing executes tasks yet.** There are no workers, no Celery or Redis, and no
+API endpoints. Agents will *pull* tasks through a future authenticated agent API; the
+Core never connects to agents, customer databases or S3.
+
+Code: `backend/store/models/scan_task.py`, migration `6d821c26bb0a`, and in
+`backend/orchestrator/`: `task_state_machine.py`, `task_parameters.py`,
+`task_repository.py` and `task_service.py`.
+
+## Model: `scan_tasks`
+
+| Column | Notes |
+| ------ | ----- |
+| `id`, `created_at`, `updated_at` | UUID primary key; timezone-aware timestamps (existing mixins) |
+| `tenant_id`, `scan_id` | FKs (`ON DELETE CASCADE`). Source and other scan data are **not** duplicated |
+| `task_type` | `discover_assets`, `extract_metadata`, `sample_data`, `classify_data`, `store_findings` |
+| `status` | `pending`, `claimed`, `running`, `completed`, `failed`, `cancelled` |
+| `priority` | 0–100 (higher first); default 50 |
+| `assigned_agent_id` | `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`; reservation or claim holder |
+| `attempt_count` / `max_attempts` | 0 ≤ attempts ≤ max; max 1–10 (default 3) |
+| `claimed_at`, `started_at`, `completed_at`, `next_retry_at` | timezone-aware |
+| `failure_category` | enumerated `FailureCategory` (same values as scans and the connector error categories) |
+| `failure_code` | optional short code `^[A-Za-z0-9_.:-]{1,64}$` (for example `1045`, `libpq:authentication_failed`) |
+| `parameters` | JSONB object; allow-listed keys only (below) |
+
+**Indexes:** `(tenant_id, scan_id)`, `(status, priority)`, `assigned_agent_id` and
+`next_retry_at`.
+
+**CHECK constraints** enforce the bounds and formats, and keep each status consistent
+with its data:
+* `pending` has no claim, start or end time;
+* `claimed` has an agent and `claimed_at`;
+* `running` also has `started_at` and at least one attempt;
+* terminal states have `completed_at`;
+* `failed` has a `failure_category`;
+* the timestamps are ordered.
+
+These hold even for code that bypasses the service (tested).
+
+**Why a migration:** tasks are durable, shared coordination state, and claiming relies
+on database row locks; no existing table fits. Migration `6d821c26bb0a` only creates
+`scan_tasks` and its indexes, and its downgrade only drops them. Tests run upgrade,
+downgrade, and upgrade again on a throwaway database, and compare the models with the
+migrated schema (no differences).
+
+`FailureCategory` moved, unchanged, from `backend/orchestrator/service.py` to
+`backend/store/models/enums.py`, because the CHECK constraint needs it in the store
+layer. `backend.orchestrator.FailureCategory` is still the same class.
+
+## Parameters (`task_parameters.py`)
+
+Only these keys, each strictly validated, and only those permitted for the task type.
+There are no free text, nested objects, raw S3 keys, SQL, connection strings or
+credentials. Error messages name the key, never the value.
+
+| Key | Value | Allowed for |
+| --- | ----- | ----------- |
+| `asset_refs` | 1–1000 log-safe ids: `schema.table` or S3 `obj:<12 hex>[.ext]` (`key_ref`) | extract, sample, classify, store |
+| `schemas` | 1–50 SQL identifiers | discover |
+| `incremental` | bool | discover |
+| `max_rows` | 1–1000 | sample |
+| `max_object_bytes` | 1–64 MiB | sample |
+| `detector_version` | `[A-Za-z0-9_.:+-]{1,50}` | classify |
+
+## State machine (`task_state_machine.py`)
+
+```
+pending ──claim──► claimed ──start──► running ──complete──► completed
+   ▲                  │                  ├────fail───────► failed ──retry──► pending
+   └────release───────┘                  └────cancel─────► cancelled
+pending / claimed ──cancel──► cancelled
+```
+
+* **Base transitions**, as specified: `pending→claimed`, `claimed→running`,
+  `claimed→pending` (release), `running→completed|failed|cancelled` and
+  `failed→pending` (retry).
+* **Addition:** `pending→cancelled` and `claimed→cancelled`. Without them, the
+  outstanding tasks of a cancelled scan could never be closed; `cancel_open_tasks`
+  relies on this.
+* **Terminal:** `completed` and `cancelled` are final. `failed` restarts only through
+  `retry_task`.
+* **Idempotent repeats:** repeating `complete`, `fail` or `cancel` returns
+  `changed=False`, writes nothing and isn't audited again. Other invalid transitions
+  raise `InvalidTaskTransitionError` (or a subclass).
+
+## Service operations (`ScanTaskService`)
+
+Every operation takes `tenant_id`. Tasks and scans of another tenant are reported as
+not found. Each operation is one transaction: the task change and its audit event
+commit together, and errors roll back both (`ScanPersistenceError`, with no driver
+messages).
+
+| Operation | Who | Rule |
+| --------- | --- | ---- |
+| `create_task(tenant_id, scan_id, task_type, actor, priority, max_attempts, parameters)` | operator | scan exists for the tenant and is `pending`/`running`; inputs validated |
+| `get_task`, `list_scan_tasks(statuses=)` | any | tenant-scoped; ordered by priority |
+| `assign_task(..., agent_id, actor)` | operator | `pending` only; reserves the task for that agent |
+| `claim_task(..., agent_id)` | agent | `pending`, not reserved for another agent, retry time reached, scan open. A repeat by the holder is idempotent; another agent gets `TaskAlreadyClaimedError` |
+| `claim_next_task(tenant_id, agent_id, task_types=, scan_id=)` | agent | highest priority first, claimable task via `FOR UPDATE SKIP LOCKED`; `None` if nothing is available |
+| `start_task(..., agent_id)` | holder | `claimed → running`; **scan must be running**; `attempt_count += 1` (never above `max_attempts`) |
+| `complete_task`, `fail_task(category, failure_code)` | holder | `running` → final; failure input enumerated or short-code only |
+| `release_task(..., agent_id)` | holder | `claimed → pending`; clears agent and reservation; consumes no attempt |
+| `cancel_task`, `cancel_open_tasks(scan_id)` | operator | pending/claimed/running → `cancelled` |
+| `retry_task(..., actor, retry_at=None)` | operator | `failed` only, attempts left, scan open. `retry_at` is timezone-aware and at most 30 days ahead (`None` = immediately). Keeps the last failure category and code |
+
+**Agents** are identified by an id supplied by the (future) authenticated service
+layer. It is validated as 1–128 characters of `[A-Za-z0-9_.:-]`. Agent operations are
+audited with actor `agent:<id>`. Only the holder can start, complete, fail or release.
+
+## Concurrency
+
+* **Specific task:** `SELECT … FOR UPDATE` on the task row. Two agents claiming the same
+  task are serialised: exactly one succeeds and the other gets
+  `TaskAlreadyClaimedError` (10 race rounds tested).
+* **Next task:** `FOR UPDATE SKIP LOCKED OF scan_tasks`. Concurrent agents skip each
+  other's locked rows, so they never receive the same task (8 agents against 5 tasks
+  tested: 5 distinct claims, one audit event each).
+* **Scan row:** read `FOR SHARE` by task operations, so scan transitions (`FOR UPDATE`)
+  can't interleave with a task claim or start, while tasks of one scan still proceed in
+  parallel.
+* **Lock order** is always task then scan, and scan operations lock only the scan, so
+  they can't deadlock.
+* **Lock timeout:** PostgreSQL `lock_timeout` (5 s) bounds waits.
+* **No in-memory locks** are used for correctness.
+
+## Retry and failure
+
+* **Attempts:** `start` consumes an attempt, and `retry` requires
+  `attempt_count < max_attempts`, otherwise `TaskRetryLimitReachedError`. Completed and
+  cancelled tasks cannot be retried (`TaskRetryNotAllowedError`), and neither can tasks
+  of a finished scan.
+* **Failure fields:** the task row keeps the **latest** failure category and code. The
+  **full history** is in the audit log: one `task.failed` event per failure, with
+  category, code, attempt count and `retry_eligible`.
+* **Retry times:** `retry_at` delays claiming until that time. There is no automatic
+  retry worker today.
+
+## Audit events
+
+`task.created`, `task.assigned`, `task.claimed`, `task.started`, `task.completed`,
+`task.failed`, `task.cancelled`, `task.released` and `task.retry_scheduled`.
+
+Each event (`resource_type="scan_task"`, `resource_id=<task id>`) is written in the same
+transaction as the change. Metadata contains only:
+* scan id, task type, status / `from_status`;
+* attempt counts;
+* agent id;
+* failure category / code, `retry_eligible`, `next_retry_at`;
+* priority and **parameter keys** (not values).
+
+The existing append-only audit protection is unchanged.
+
+## Security and tenant isolation
+
+* **Tenant scope:** every query filters by `tenant_id`, and cross-tenant ids behave as
+  not found (tested).
+* **No sensitive columns:** there's no column for credentials, connection strings,
+  messages or payloads. Parameters are allow-listed, failures enumerated, and formats
+  CHECK-constrained in the database.
+* **Leakage tested:** sentinel PII and secret strings passed as parameters or failure
+  codes are rejected, and appear nowhere in `scan_tasks` or `audit_log`.
+* **Boundary:** the task modules import no agent code, AWS SDK, database driver, Celery
+  or Redis (test-enforced).
+
+## Known limitations
+
+* **No HTTP or agent API yet:** agent authentication and the pull endpoint are future
+  work.
+* **No execution, no automatic retries, no heartbeat or lease timeout:** a task whose
+  agent disappears stays `claimed` / `running` until it is released or cancelled.
+* **Scan and task lifecycles are not yet linked automatically.** For example, completing
+  a scan doesn't check its tasks, and cancelling a scan doesn't cancel them; call
+  `cancel_open_tasks`.
+* **Releasing a reserved task clears the reservation.**

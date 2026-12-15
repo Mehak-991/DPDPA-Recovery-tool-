@@ -37,6 +37,47 @@ class FindingStatus(StrEnum):
     RESOLVED = "resolved"
 
 
+class FailureCategory(StrEnum):
+    """Safe, enumerated failure reasons. Never free text or raw error messages.
+
+    The first nine mirror the Scanner Agent's connector error categories
+    (``agent.connectors.errors.ErrorCategory``) so agent failures map one-to-one.
+    Defined in the store layer so the ``scan_tasks.failure_category`` CHECK constraint
+    can use it; ``backend.orchestrator`` re-exports it unchanged.
+    """
+
+    CONFIGURATION = "configuration"
+    CONNECTION = "connection"
+    AUTHENTICATION = "authentication"
+    AUTHORIZATION = "authorization"
+    NOT_FOUND = "not_found"
+    ASSET_DISCOVERY = "asset_discovery"
+    SCHEMA_DISCOVERY = "schema_discovery"
+    SAMPLING = "sampling"
+    UNSUPPORTED_OPERATION = "unsupported_operation"
+    DISPATCH = "dispatch"
+    TIMEOUT = "timeout"
+    AGENT_ERROR = "agent_error"
+    INTERNAL = "internal"
+
+
+class TaskType(StrEnum):
+    DISCOVER_ASSETS = "discover_assets"
+    EXTRACT_METADATA = "extract_metadata"
+    SAMPLE_DATA = "sample_data"
+    CLASSIFY_DATA = "classify_data"
+    STORE_FINDINGS = "store_findings"
+
+
+class TaskStatus(StrEnum):
+    PENDING = "pending"
+    CLAIMED = "claimed"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
 def str_enum(enum_cls: type[StrEnum], name: str) -> SAEnum:
     """VARCHAR + CHECK constraint storing the enum *values* (e.g. 'completed')."""
     return SAEnum(
