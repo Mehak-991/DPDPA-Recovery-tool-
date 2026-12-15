@@ -50,6 +50,7 @@ from backend.orchestrator.errors import (
     TaskRetryLimitReachedError,
     TaskRetryNotAllowedError,
 )
+from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, Page, check_page
 from backend.orchestrator.service import _ACTOR_RE, _DETAIL_CODE_RE, DEFAULT_LOCK_TIMEOUT_MS
 from backend.orchestrator.task_parameters import validate_parameters
 from backend.orchestrator.task_state_machine import TaskEvent, plan_task_transition
@@ -736,3 +737,50 @@ class ScanTaskService:
                 _view(t, changed=False)
                 for t in repo.list_for_scan(session, scan_id, tenant_id, statuses)
             ]
+
+    def page_scan_tasks(
+        self,
+        scan_id: uuid.UUID,
+        *,
+        tenant_id: uuid.UUID,
+        statuses: Iterable[TaskStatus] | None = None,
+        task_types: Iterable[TaskType] | None = None,
+        limit: int = DEFAULT_PAGE_SIZE,
+        offset: int = 0,
+    ) -> Page[TaskView]:
+        """One page of a scan's tasks (highest priority first, stable order), optionally
+        filtered by status and type.
+
+        Raises:
+            ScanNotFoundError: no such scan for this tenant.
+            InvalidTaskConfigurationError: unknown status or task type.
+            InvalidPageError: ``limit`` 1-100 / ``offset`` 0-10000 violated.
+        """
+        scan_id = _require_uuid("scan_id", scan_id)
+        tenant_id = _require_uuid("tenant_id", tenant_id)
+        try:
+            wanted_statuses = [TaskStatus(s) for s in statuses] if statuses is not None else None
+            wanted_types = [TaskType(t) for t in task_types] if task_types is not None else None
+        except ValueError:
+            raise InvalidTaskConfigurationError(
+                "statuses or task_types contains an unknown value"
+            ) from None
+        limit, offset = check_page(limit, offset)
+        with self._transaction() as session:
+            if repo.get_scan(session, scan_id, tenant_id) is None:
+                raise ScanNotFoundError(f"Scan {scan_id} not found")
+            rows, total = repo.page_for_scan(
+                session,
+                scan_id,
+                tenant_id,
+                statuses=wanted_statuses,
+                task_types=wanted_types,
+                limit=limit,
+                offset=offset,
+            )
+            return Page(
+                items=[_view(t, changed=False) for t in rows],
+                total=total,
+                limit=limit,
+                offset=offset,
+            )

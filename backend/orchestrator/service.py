@@ -25,23 +25,25 @@ reported as not found, so tenants cannot probe each other's scan ids.
 
 import re
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.orchestrator.errors import (
+    DataSourceNotFoundError,
     InvalidScanConfigurationError,
     OrchestratorError,
     ScanNotFoundError,
     ScanPersistenceError,
     TenantSourceMismatchError,
 )
+from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, Page, check_page
 from backend.orchestrator.progress import InMemoryProgressStore, ScanProgress
 from backend.orchestrator.state_machine import INITIAL_STATE, ScanEvent, plan_transition
 from backend.store.models import AuditLog, DataSource, Scan, ScanStatus, Tenant
@@ -253,7 +255,7 @@ class ScanLifecycleService:
         """
         source = session.get(DataSource, source_id)
         if source is None:
-            raise InvalidScanConfigurationError(f"Data source {source_id} not found")
+            raise DataSourceNotFoundError(f"Data source {source_id} not found")
         if source.tenant_id != tenant_id:
             raise TenantSourceMismatchError(
                 f"Data source {source_id} does not belong to tenant {tenant_id}"
@@ -415,6 +417,54 @@ class ScanLifecycleService:
         """``pending|running → cancelled``; repeating it is idempotent. Completed or
         failed scans cannot be cancelled."""
         return self._transition(ScanEvent.CANCEL, scan_id, tenant_id, actor)
+
+    def list_scans(
+        self,
+        *,
+        tenant_id: uuid.UUID,
+        statuses: Iterable[ScanStatus] | None = None,
+        source_id: uuid.UUID | None = None,
+        limit: int = DEFAULT_PAGE_SIZE,
+        offset: int = 0,
+    ) -> Page[ScanStatusView]:
+        """Scans of ``tenant_id``, newest first (``created_at DESC, id DESC``: stable).
+
+        Optional filters: any of ``statuses`` and one ``source_id``.
+
+        Raises:
+            InvalidScanConfigurationError: bad ids or status values.
+            InvalidPageError: ``limit`` 1-100 / ``offset`` 0-10000 violated.
+        """
+        tenant_id = _require_uuid("tenant_id", tenant_id)
+        if source_id is not None:
+            source_id = _require_uuid("source_id", source_id)
+        try:
+            wanted = [ScanStatus(s) for s in statuses] if statuses is not None else None
+        except ValueError:
+            raise InvalidScanConfigurationError(
+                "statuses contains an unknown scan status"
+            ) from None
+        limit, offset = check_page(limit, offset)
+        conditions = [Scan.tenant_id == tenant_id]
+        if wanted is not None:
+            conditions.append(Scan.status.in_(wanted))
+        if source_id is not None:
+            conditions.append(Scan.source_id == source_id)
+        with self._transaction() as session:
+            total = session.scalar(select(func.count()).select_from(Scan).where(*conditions))
+            scans = session.scalars(
+                select(Scan)
+                .where(*conditions)
+                .order_by(Scan.created_at.desc(), Scan.id.desc())
+                .limit(limit)
+                .offset(offset)
+            ).all()
+            return Page(
+                items=[self._view(session, scan, changed=False) for scan in scans],
+                total=int(total or 0),
+                limit=limit,
+                offset=offset,
+            )
 
     def get_scan_status(self, scan_id: uuid.UUID, *, tenant_id: uuid.UUID) -> ScanStatusView:
         """Current status and safe metadata (and latest progress, if a store is set)."""

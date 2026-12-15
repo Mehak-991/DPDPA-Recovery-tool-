@@ -69,5 +69,11 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   one transaction with the scan change and audit events; no migration
   ([scan-task-coordination.md](scan-task-coordination.md)). Still pending: creating later
   pipeline stages from discovery results, and task-aware scan completion.
+* **Scan and task management API (Day 11, done).** `/api/v1` endpoints to create, list,
+  get and cancel scans and to list, get, assign and cancel tasks. OIDC/JWT bearer
+  authentication with the tenant taken from the token, scope-based authorization,
+  consistent safe errors; no migration ([api.md](api.md)). Still pending: agent
+  registration, authentication and agent-facing endpoints, identity-provider deployment
+  configuration, and rate limiting at the gateway.
 * **End to end.** Driving connectors through the registry from dispatched scans,
   agent-to-Core transport with authentication, and console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).

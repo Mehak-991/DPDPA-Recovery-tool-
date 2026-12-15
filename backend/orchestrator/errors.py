@@ -27,6 +27,12 @@ class InvalidScanConfigurationError(OrchestratorError, ValueError):
     code = "invalid_scan_configuration"
 
 
+class DataSourceNotFoundError(InvalidScanConfigurationError):
+    """No data source with this id exists."""
+
+    code = "data_source_not_found"
+
+
 class TenantSourceMismatchError(InvalidScanConfigurationError):
     """The data source belongs to a different tenant."""
 

@@ -21,7 +21,7 @@ import uuid
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from backend.store.models import Scan, ScanStatus, ScanTask, TaskStatus, TaskType
@@ -58,6 +58,34 @@ def list_for_scan(
         stmt = stmt.where(ScanTask.status.in_(list(statuses)))
     stmt = stmt.order_by(ScanTask.priority.desc(), ScanTask.created_at, ScanTask.id)
     return session.scalars(stmt).all()
+
+
+def page_for_scan(
+    session: Session,
+    scan_id: uuid.UUID,
+    tenant_id: uuid.UUID,
+    *,
+    statuses: Iterable[TaskStatus] | None,
+    task_types: Iterable[TaskType] | None,
+    limit: int,
+    offset: int,
+) -> tuple[Sequence[ScanTask], int]:
+    """One page of a scan's tasks (same stable order as :func:`list_for_scan`) and the
+    total number of matching tasks."""
+    conditions = [ScanTask.scan_id == scan_id, ScanTask.tenant_id == tenant_id]
+    if statuses is not None:
+        conditions.append(ScanTask.status.in_(list(statuses)))
+    if task_types is not None:
+        conditions.append(ScanTask.task_type.in_(list(task_types)))
+    total = session.scalar(select(func.count()).select_from(ScanTask).where(*conditions)) or 0
+    rows = session.scalars(
+        select(ScanTask)
+        .where(*conditions)
+        .order_by(ScanTask.priority.desc(), ScanTask.created_at, ScanTask.id)
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return rows, int(total)
 
 
 def lock_open_tasks(
