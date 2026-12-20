@@ -1,9 +1,13 @@
 """Import every model here so Base.metadata is complete (used by Alembic autogenerate)."""
 
+from backend.store.models.agent import Agent
 from backend.store.models.audit_log import AuditLog, AuditLogImmutableError
 from backend.store.models.data_asset import DataAsset
 from backend.store.models.data_source import DataSource
 from backend.store.models.enums import (
+    AgentOperationalStatus,
+    AgentRegistrationStatus,
+    AgentRevocationReason,
     AssetType,
     FailureCategory,
     FindingStatus,
@@ -19,6 +23,10 @@ from backend.store.models.scan_task import ScanTask
 from backend.store.models.tenant import Tenant
 
 __all__ = [
+    "Agent",
+    "AgentOperationalStatus",
+    "AgentRegistrationStatus",
+    "AgentRevocationReason",
     "AssetType",
     "AuditLog",
     "AuditLogImmutableError",

@@ -414,14 +414,22 @@ def test_concurrent_cancels_and_agent_activity_leave_no_open_task(
 # --------------------------------------------------------------------------- schema
 
 
+DAY9_SCAN_TASKS_REVISION = "6d821c26bb0a"
+DAY12_AGENTS_REVISION = "82cfbcd04bad"
+
+
 def test_no_new_migration_and_schema_matches() -> None:
-    """Day 10 adds no migration: the head is still the Day 9 scan_tasks revision (the
-    model/schema comparison itself is in test_scan_tasks_lifecycle)."""
+    """Day 10 added no migration: the revision after the Day 9 scan_tasks revision is the
+    Day 12 agents revision, with nothing in between (the model/schema comparison itself
+    is in test_scan_tasks_lifecycle)."""
     script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
-    assert script.get_heads() == ["6d821c26bb0a"]
+    assert script.get_heads() == [DAY12_AGENTS_REVISION]
+    day12 = script.get_revision(DAY12_AGENTS_REVISION)
+    assert day12 is not None and day12.down_revision == DAY9_SCAN_TASKS_REVISION
 
 
 def test_coordinator_runs_on_the_migrated_schema(engine: Engine) -> None:
+    script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
     with engine.connect() as conn:
         version = conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one()
-    assert version == "6d821c26bb0a"
+    assert [version] == script.get_heads()

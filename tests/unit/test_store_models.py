@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 
 from backend.store.base import Base
 from backend.store.models import (
+    Agent,
     AuditLog,
     AuditLogImmutableError,
     DataAsset,
@@ -29,8 +30,9 @@ EXPECTED_TABLES = {
     "findings",
     "audit_log",
     "scan_tasks",
+    "agents",
 }
-ALL_MODELS = [Tenant, DataSource, Scan, DataAsset, Field, Finding, AuditLog, ScanTask]
+ALL_MODELS = [Tenant, DataSource, Scan, DataAsset, Field, Finding, AuditLog, ScanTask, Agent]
 
 
 def _table(model: type[Base]) -> Table:

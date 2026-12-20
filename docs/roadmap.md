@@ -72,8 +72,16 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
 * **Scan and task management API (Day 11, done).** `/api/v1` endpoints to create, list,
   get and cancel scans and to list, get, assign and cancel tasks. OIDC/JWT bearer
   authentication with the tenant taken from the token, scope-based authorization,
-  consistent safe errors; no migration ([api.md](api.md)). Still pending: agent
-  registration, authentication and agent-facing endpoints, identity-provider deployment
-  configuration, and rate limiting at the gateway.
+  consistent safe errors; no migration ([api.md](api.md)). Still pending:
+  identity-provider deployment configuration and rate limiting at the gateway.
+* **Agent registration and identity (Day 12, foundation done).** `agents` table
+  (migration `82cfbcd04bad`), certificate-fingerprint identities, a
+  register/approve/activate/deactivate/revoke lifecycle with four-eyes approval and
+  audited events, an `AgentAuthenticator` for the mutual TLS contract, and OIDC-protected
+  admin endpoints ([agent-registry.md](agent-registry.md)). Still pending:
+  * mTLS infrastructure: agent CA, TLS terminator, trusted certificate hand-off;
+  * agent-facing endpoints (task polling and claiming), heartbeats and monitoring;
+  * linking `assign_task` to registered, active agents;
+  * certificate rotation.
 * **End to end.** Driving connectors through the registry from dispatched scans,
   agent-to-Core transport with authentication, and console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).

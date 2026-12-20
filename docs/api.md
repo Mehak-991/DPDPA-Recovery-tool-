@@ -1,4 +1,4 @@
-# Core REST API v1: scans and tasks
+# Core REST API v1: scans, tasks and agents
 
 Day 11 exposes scan and task management over HTTP under `/api/v1`. The routes are thin
 wrappers around the existing orchestrator services and the Day 10
@@ -7,9 +7,12 @@ directly.
 
 The interactive OpenAPI docs are served at `/docs`, and the schema at `/openapi.json`.
 
-**Not included:** agent registration, agent authentication or mTLS, agent-facing
-claim/start/complete endpoints, workers, queues, scheduling, heartbeats and UI. These are
-later roadmap stages.
+Day 12 adds the **agent administration** endpoints (`/api/v1/agents`, see
+[Agents](#agents) and [agent-registry.md](agent-registry.md)). They are for human
+operators and use the same OIDC/JWT authentication.
+
+**Not included:** agent-facing endpoints (claim/start/complete, polling, heartbeats),
+workers, queues, scheduling and UI. These are later roadmap stages.
 
 Code: `backend/api/auth.py`, `backend/api/errors.py`, `backend/api/v1/routes.py` and
 `backend/api/v1/schemas.py`.
@@ -49,6 +52,9 @@ The tenant must exist in `tenants`, otherwise `403 tenant_not_provisioned`.
 | `scans:write` | create and cancel scans |
 | `tasks:read` | list and get tasks |
 | `tasks:write` | assign and cancel tasks |
+| `agents:read` | list and get agents |
+| `agents:write` | register and deactivate agents |
+| `agents:approve` | approve, activate and revoke agents (approver ≠ registrant) |
 
 **Fail closed.** If the auth settings are missing:
 * requests without a token get `401`;
@@ -73,6 +79,13 @@ that is missing and one that belongs to another tenant both give the same
 | `GET /api/v1/tasks/{task_id}` | `tasks:read` | `200` | 401, 403, 404, 422, 503 |
 | `POST /api/v1/tasks/{task_id}/assign` | `tasks:write` | `200` | 401, 403, 404, 409, 422, 503 |
 | `POST /api/v1/tasks/{task_id}/cancel` | `tasks:write` | `200` | 401, 403, 404, 409, 422, 503 |
+| `POST /api/v1/agents` | `agents:write` | `201` + `Location` | 400, 401, 403, 409, 422, 503 |
+| `GET /api/v1/agents` | `agents:read` | `200` page | 401, 403, 422, 503 |
+| `GET /api/v1/agents/{agent_id}` | `agents:read` | `200` | 401, 403, 404, 422, 503 |
+| `POST /api/v1/agents/{agent_id}/approve` | `agents:approve` | `200` | 401, 403, 404, 409, 422, 503 |
+| `POST /api/v1/agents/{agent_id}/activate` | `agents:approve` | `200` | 401, 403, 404, 409, 422, 503 |
+| `POST /api/v1/agents/{agent_id}/deactivate` | `agents:write` | `200` | 401, 403, 404, 409, 422, 503 |
+| `POST /api/v1/agents/{agent_id}/revoke` | `agents:approve` | `200` | 401, 403, 404, 409, 422, 503 |
 
 ### Create a scan
 
@@ -178,6 +191,50 @@ No agent is contacted or registered.
 
 Both actions return `{"task": {…}, "changed": true|false}`.
 
+### Agents
+
+Administration of the Scanner Agent registry (lifecycle and security model in
+[agent-registry.md](agent-registry.md)). These endpoints are **not** used by agents, and
+no agent-facing endpoint exists yet.
+
+**Register.** Send the agent's **public** client certificate (one PEM block, at most
+16 KiB). Input containing private key material is rejected with
+`400 invalid_certificate`. The tenant comes from the token; a `tenant_id` or `agent_id`
+body field gives `422`.
+
+```http
+POST /api/v1/agents
+Authorization: Bearer eyJ...
+Content-Type: application/json
+
+{"name": "mumbai-dc-scanner-01", "description": "Scanner in the Mumbai data centre",
+ "certificate_pem": "-----BEGIN CERTIFICATE-----\nMIIB…\n-----END CERTIFICATE-----\n"}
+```
+```http
+HTTP/1.1 201 Created
+Location: /api/v1/agents/5b7e2f90-3c1d-4a8e-b6f4-9d2c0e1a7b33
+
+{"id": "5b7e2f90-…", "name": "mumbai-dc-scanner-01", "registration_status": "pending",
+ "operational_status": "inactive", "cert_fingerprint_sha256": "3f2a…", "cert_serial": "4d2a91f0c3",
+ "cert_not_before": "…", "cert_not_after": "…", "registered_at": "…", "approved_at": null, "…": "…"}
+```
+
+**Lifecycle actions** (`approve`, `activate`, `deactivate`, `revoke`) return
+`{"agent": {…}, "changed": true|false}`. Repeating an action that already took effect
+returns `changed: false`. `revoke` requires
+`{"reason": "key_compromise" | "decommissioned" | "superseded" | "administrative"}`.
+
+**List.** `GET /api/v1/agents?registration_status=pending&operational_status=active&limit=50&offset=0`
+returns agents newest first. Both filters can be repeated.
+
+**Agent-specific errors:**
+* `409 agent_identity_conflict`: the certificate is already registered (any tenant,
+  including revoked agents).
+* `409 agent_name_conflict`: the name is already used in this tenant.
+* `403 four_eyes_required`: the approver is the registrant.
+* `409 invalid_agent_transition`, `409 agent_revoked` or `409 agent_certificate_expired`.
+* `404 agent_not_found`: the agent is missing or belongs to another tenant.
+
 ## Errors
 
 Every error has the same body and an `X-Request-ID` header:
@@ -189,10 +246,10 @@ Every error has the same body and an `X-Request-ID` header:
 
 | Status | `code` examples | When |
 | ------ | --------------- | ---- |
-| 400 | `invalid_data_source`, `invalid_scan_configuration`, `invalid_task_configuration` | domain validation |
+| 400 | `invalid_data_source`, `invalid_scan_configuration`, `invalid_task_configuration`, `invalid_certificate`, `invalid_agent_input` | domain validation |
 | 401 | `unauthenticated`, `invalid_token` | missing, malformed, expired or untrusted token (`WWW-Authenticate: Bearer`) |
-| 403 | `insufficient_scope`, `tenant_not_provisioned` | authenticated but not allowed |
-| 404 | `scan_not_found`, `task_not_found`, `not_found` | missing, or another tenant's |
+| 403 | `insufficient_scope`, `tenant_not_provisioned`, `four_eyes_required` | authenticated but not allowed |
+| 404 | `scan_not_found`, `task_not_found`, `agent_not_found`, `not_found` | missing, or another tenant's |
 | 409 | `scan_already_completed`, `cancellation_not_permitted`, `invalid_task_transition`, … | lifecycle conflict (existing domain codes) |
 | 422 | `validation_error` | bad UUID, enum, bounds or body. `details` lists `loc`, `type` and `msg`; **the submitted value is never echoed** |
 | 503 | `service_unavailable` (`Retry-After: 1`), `authentication_not_configured`, `authentication_unavailable` | database failure or lock timeout (nothing committed), auth unavailable |

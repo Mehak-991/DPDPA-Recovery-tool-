@@ -30,6 +30,15 @@ from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from backend.agent_registry.errors import (
+    AgentConflictError,
+    AgentNotFoundError,
+    AgentPersistenceError,
+    AgentRegistryError,
+    FourEyesViolationError,
+    InvalidAgentInputError,
+    InvalidAgentTransitionError,
+)
 from backend.orchestrator.errors import (
     DataSourceNotFoundError,
     InvalidScanConfigurationError,
@@ -141,6 +150,32 @@ def _orchestrator_error(request: Request, exc: Exception) -> Response:
     return _unexpected(request, exc)
 
 
+_AGENT_STATUS: Final[tuple[tuple[type[AgentRegistryError], int], ...]] = (
+    (AgentNotFoundError, status.HTTP_404_NOT_FOUND),
+    (FourEyesViolationError, status.HTTP_403_FORBIDDEN),
+    (AgentConflictError, status.HTTP_409_CONFLICT),
+    (InvalidAgentTransitionError, status.HTTP_409_CONFLICT),
+    (InvalidAgentInputError, status.HTTP_400_BAD_REQUEST),
+)
+
+
+def _agent_error(request: Request, exc: Exception) -> Response:
+    assert isinstance(exc, AgentRegistryError)  # noqa: S101 - registered for this type only
+    if isinstance(exc, AgentPersistenceError):
+        return error_response(
+            request,
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            "The operation could not be completed and nothing was changed; retry later.",
+            headers={"Retry-After": "1"},
+        )
+    for kind, status_code in _AGENT_STATUS:
+        if isinstance(exc, kind):
+            return error_response(request, status_code, exc.code, str(exc))
+    # AgentAuthenticationError and anything new: never reveal details to callers.
+    return _unexpected(request, exc)
+
+
 def _api_error(request: Request, exc: Exception) -> Response:
     assert isinstance(exc, ApiError)  # noqa: S101
     return error_response(request, exc.status_code, exc.code, exc.message, headers=exc.headers)
@@ -214,6 +249,7 @@ def install_error_handling(app: FastAPI) -> None:
     app.middleware("http")(_request_id_middleware)
     app.add_exception_handler(ApiError, _api_error)
     app.add_exception_handler(OrchestratorError, _orchestrator_error)
+    app.add_exception_handler(AgentRegistryError, _agent_error)
     app.add_exception_handler(RequestValidationError, _validation_error)
     app.add_exception_handler(StarletteHTTPException, _http_error)
     app.add_exception_handler(DatabaseNotConfiguredError, _database_not_configured)

@@ -22,6 +22,7 @@ tenants ──┬──< data_sources ──┬──< data_assets ──< field
 | `fields`       | Column, key or JSON path in an asset (structure only)  | —                                                                 |
 | `findings`     | Personal-data category detected in a field             | **unique `(field_id, category)`**; `0 ≤ confidence ≤ 1`; `match_count ≤ sample_size` |
 | `audit_log`    | Append-only audit trail                                | see below                                                         |
+| `agents`       | Registered Scanner Agent identity (Day 12)             | **unique `cert_fingerprint_sha256`** (public certificate only, no keys); unique `(tenant_id, name)`; status CHECKs; see [agent-registry.md](agent-registry.md) |
 
 Conventions:
 

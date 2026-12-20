@@ -15,8 +15,12 @@ Verification (all mandatory):
 * The **tenant** comes only from the signed ``auth_tenant_claim`` claim (a UUID). It is
   never read from the URL, query or body. The tenant must exist, otherwise ``403``.
 * **Scopes** come from ``scope`` (space-separated) or ``scp`` (list or string).
-  Endpoints require ``scans:read``, ``scans:write``, ``tasks:read`` or ``tasks:write``,
-  otherwise ``403``.
+  Endpoints require ``scans:read``, ``scans:write``, ``tasks:read``, ``tasks:write``,
+  ``agents:read``, ``agents:write`` or ``agents:approve``, otherwise ``403``.
+
+This module authenticates **human operators only**. Scanner Agents authenticate with
+client certificates (mutual TLS) through ``backend.agent_registry.authentication``;
+the two mechanisms share nothing.
 
 When the issuer, audience or key settings are missing, protected endpoints answer
 ``503 authentication_not_configured``: the API fails closed.
@@ -46,6 +50,9 @@ SCOPE_SCANS_READ: Final = "scans:read"
 SCOPE_SCANS_WRITE: Final = "scans:write"
 SCOPE_TASKS_READ: Final = "tasks:read"
 SCOPE_TASKS_WRITE: Final = "tasks:write"
+SCOPE_AGENTS_READ: Final = "agents:read"
+SCOPE_AGENTS_WRITE: Final = "agents:write"
+SCOPE_AGENTS_APPROVE: Final = "agents:approve"
 
 ASYMMETRIC_ALGORITHMS: Final = frozenset(
     {"RS256", "RS384", "RS512", "PS256", "PS384", "PS512", "ES256", "ES384", "ES512", "EdDSA"}

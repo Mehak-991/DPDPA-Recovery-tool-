@@ -78,6 +78,30 @@ class TaskStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class AgentRegistrationStatus(StrEnum):
+    """Trust decision about an agent identity. ``revoked`` is final."""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    REVOKED = "revoked"
+
+
+class AgentOperationalStatus(StrEnum):
+    """Whether an approved agent may currently authenticate."""
+
+    INACTIVE = "inactive"
+    ACTIVE = "active"
+
+
+class AgentRevocationReason(StrEnum):
+    """Predefined revocation reasons (no free text, so nothing sensitive is stored)."""
+
+    KEY_COMPROMISE = "key_compromise"
+    DECOMMISSIONED = "decommissioned"
+    SUPERSEDED = "superseded"
+    ADMINISTRATIVE = "administrative"
+
+
 def str_enum(enum_cls: type[StrEnum], name: str) -> SAEnum:
     """VARCHAR + CHECK constraint storing the enum *values* (e.g. 'completed')."""
     return SAEnum(
