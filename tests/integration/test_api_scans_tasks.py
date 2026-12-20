@@ -19,6 +19,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import Engine, func, select
 from sqlalchemy.orm import Session, sessionmaker
 
+from backend.agent_registry import AgentRegistryService
 from backend.api.auth import TokenVerifier, get_session_factory_provider, get_token_verifier
 from backend.api.main import create_app
 from backend.api.v1.routes import get_coordinator
@@ -26,6 +27,7 @@ from backend.common.config import Settings
 from backend.orchestrator import InitialTaskSpec, ScanTaskCoordinator, TaskType
 from backend.store.database import get_session_factory
 from backend.store.models import AuditLog, DataSource, Scan, ScanTask, Tenant
+from tests.agent_certs import make_cert
 
 ISSUER = "https://idp.example.test/realms/dpdpa"
 AUDIENCE = "dpdpa-core"
@@ -144,6 +146,24 @@ def counts(factory: sessionmaker[Session], tenant_id: uuid.UUID) -> tuple[int, i
 
 def coordinator(factory: sessionmaker[Session]) -> ScanTaskCoordinator:
     return ScanTaskCoordinator(factory)
+
+
+def registered_agent(
+    factory: sessionmaker[Session], tenant_id: uuid.UUID, *, approve: bool = True
+) -> str:
+    """A registered (and by default approved) agent of the tenant; returns its id.
+
+    Since Day 13 the assign endpoint only accepts registered, approved agents."""
+    registry = AgentRegistryService(factory)
+    view = registry.register_agent(
+        tenant_id=tenant_id,
+        name=f"agent-{uuid.uuid4().hex[:8]}",
+        certificate_pem=make_cert().pem,
+        actor="user:registrar",
+    )
+    if approve:
+        registry.approve_agent(view.agent_id, tenant_id=tenant_id, actor="user:approver")
+    return str(view.agent_id)
 
 
 # --------------------------------------------------------------------------- create scan
@@ -384,14 +404,21 @@ def test_task_responses_never_expose_parameter_values(
 
 
 def test_task_cross_tenant_access_is_404(
-    client: TestClient, org: Org, other: Org, populated: dict[str, Any]
+    client: TestClient,
+    org: Org,
+    other: Org,
+    populated: dict[str, Any],
+    factory: sessionmaker[Session],
 ) -> None:
     task_id = populated["sample"].task_id
+    others_agent = registered_agent(factory, other.tenant_id)
     calls = [
         client.get(f"/api/v1/tasks/{task_id}", headers=other.headers),
         client.get(f"/api/v1/scans/{populated['scan_id']}/tasks", headers=other.headers),
         client.post(
-            f"/api/v1/tasks/{task_id}/assign", json={"agent_id": A1}, headers=other.headers
+            f"/api/v1/tasks/{task_id}/assign",
+            json={"agent_id": others_agent},
+            headers=other.headers,
         ),
         client.post(f"/api/v1/tasks/{task_id}/cancel", headers=other.headers),
     ]
@@ -404,15 +431,22 @@ def test_assign_task(
     client: TestClient, org: Org, populated: dict[str, Any], factory: sessionmaker[Session]
 ) -> None:
     url = f"/api/v1/tasks/{populated['sample'].task_id}/assign"
-    first = client.post(url, json={"agent_id": A1}, headers=org.headers)
+    agent = registered_agent(factory, org.tenant_id)
+    first = client.post(url, json={"agent_id": agent}, headers=org.headers)
     assert first.status_code == 200
     assert first.json()["changed"] is True
-    assert first.json()["task"]["assigned_agent_id"] == A1
-    again = client.post(url, json={"agent_id": A1}, headers=org.headers).json()
+    assert first.json()["task"]["assigned_agent_id"] == agent
+    again = client.post(url, json={"agent_id": agent}, headers=org.headers).json()
     assert again["changed"] is False
-    bad = client.post(url, json={"agent_id": "has spaces"}, headers=org.headers)
-    assert bad.status_code == 422
-    extra = client.post(url, json={"agent_id": A1, "status": "claimed"}, headers=org.headers)
+    for bad_id in ("has spaces", A1):  # not a UUID
+        bad = client.post(url, json={"agent_id": bad_id}, headers=org.headers)
+        assert bad.status_code == 422
+    pending = registered_agent(factory, org.tenant_id, approve=False)
+    for unassignable in (str(uuid.uuid4()), pending):  # unknown, or not approved
+        resp = client.post(url, json={"agent_id": unassignable}, headers=org.headers)
+        assert resp.status_code == 400
+        assert resp.json()["error"]["code"] == "agent_not_assignable"
+    extra = client.post(url, json={"agent_id": agent, "status": "claimed"}, headers=org.headers)
     assert extra.status_code == 422
     assigned = [e for e in audit(factory, org.tenant_id) if e.action == "task.assigned"]
     assert len(assigned) == 1 and assigned[0].actor == "user:ops-admin"
@@ -427,7 +461,9 @@ def test_assign_or_cancel_in_wrong_state_is_conflict(
     tasks.start_task(task_id, tenant_id=org.tenant_id, agent_id=A1)
     tasks.complete_task(task_id, tenant_id=org.tenant_id, agent_id=A1)
     assign = client.post(
-        f"/api/v1/tasks/{task_id}/assign", json={"agent_id": A1}, headers=org.headers
+        f"/api/v1/tasks/{task_id}/assign",
+        json={"agent_id": registered_agent(factory, org.tenant_id)},
+        headers=org.headers,
     )
     cancel = client.post(f"/api/v1/tasks/{task_id}/cancel", headers=org.headers)
     assert assign.status_code == cancel.status_code == 409

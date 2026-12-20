@@ -265,7 +265,7 @@ AGENT_URL = f"/api/v1/agents/{uuid.uuid4()}"
         (InvalidCertificateError("private key"), 400, "invalid_certificate"),
         (InvalidAgentInputError("bad"), 400, "invalid_agent_input"),
         (AgentPersistenceError("db", cause_type="OperationalError"), 503, "service_unavailable"),
-        (AgentAuthenticationError(AgentAuthFailure.REVOKED), 500, "internal_error"),
+        (AgentAuthenticationError(AgentAuthFailure.REVOKED), 401, "agent_unauthenticated"),
         (RuntimeError(f"boom {SENTINEL}"), 500, "internal_error"),
     ],
 )
@@ -278,8 +278,11 @@ def test_agent_error_mapping(
     assert resp.status_code == status_code, resp.text
     body = resp.json()
     assert set(body) == {"error"} and body["error"]["code"] == code
-    for leak in (SENTINEL, "OperationalError", "Traceback", "agent_authentication_failed"):
+    for leak in (SENTINEL, "OperationalError", "Traceback"):
         assert leak not in resp.text
+    if status_code == 401:  # one generic answer: the failure reason is never revealed
+        assert body["error"]["message"] == "Agent authentication failed"
+        assert "revoked" not in resp.text
     if status_code == 503:
         assert resp.headers["Retry-After"] == "1"
 

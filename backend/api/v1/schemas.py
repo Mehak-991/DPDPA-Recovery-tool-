@@ -9,21 +9,19 @@
 """
 
 import uuid
-from typing import Final
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from backend.orchestrator.coordinator import CoordinatedScanView
 from backend.orchestrator.service import ScanStatusView
-from backend.orchestrator.task_service import _AGENT_ID_RE, TaskView
+from backend.orchestrator.task_service import TaskView
 from backend.store.models.enums import FailureCategory, ScanStatus, TaskStatus, TaskType
-
-AGENT_ID_PATTERN: Final = f"^{_AGENT_ID_RE.pattern}$"
 
 _SCAN_ID = "7d0c4a3e-5b8f-4f8e-9a51-2f6d1c9b0e11"
 _SOURCE_ID = "1f4b2c6d-8e9a-4b3c-9d7e-5a6b7c8d9e0f"
 _TASK_ID = "c3a9e2f1-6b4d-4e8a-8f2c-1d0e9b7a6c55"
 _TS = "2026-12-16T09:30:00Z"
+_AGENT_ID = "5b7e2f90-3c1d-4a8e-b6f4-9d2c0e1a7b33"
 
 
 class RequestModel(BaseModel):
@@ -43,15 +41,12 @@ class CreateScanRequest(RequestModel):
 
 
 class AssignTaskRequest(RequestModel):
-    """Reserve a pending task for one agent (only that agent may claim it)."""
+    """Reserve a pending task for one registered agent (only that agent may claim it)."""
 
-    model_config = ConfigDict(json_schema_extra={"examples": [{"agent_id": "agent-mumbai-01"}]})
+    model_config = ConfigDict(json_schema_extra={"examples": [{"agent_id": _AGENT_ID}]})
 
-    agent_id: str = Field(
-        min_length=1,
-        max_length=128,
-        pattern=AGENT_ID_PATTERN,
-        description="Agent identifier: 1-128 of letters, digits, . _ : -; starts alphanumeric.",
+    agent_id: uuid.UUID = Field(
+        description="Id of an approved, non-revoked agent of the caller's tenant.",
     )
 
 
@@ -138,6 +133,21 @@ class ScanCreatedResponse(BaseModel):
         return cls(scan=ScanResponse.from_view(view.scan), task_ids=list(view.created_task_ids))
 
 
+class ScanStartedResponse(BaseModel):
+    """The started scan and the ids of any initial tasks created by the start."""
+
+    scan: ScanResponse
+    created_task_ids: list[uuid.UUID] = Field(
+        description="Initial tasks that were missing and were created by this call."
+    )
+
+    @classmethod
+    def from_view(cls, view: CoordinatedScanView) -> "ScanStartedResponse":
+        return cls(
+            scan=ScanResponse.from_view(view.scan), created_task_ids=list(view.created_task_ids)
+        )
+
+
 class ScanCancelledResponse(BaseModel):
     """Result of a cancellation. ``changed`` is false for a repeated cancel."""
 
@@ -168,7 +178,7 @@ class TaskResponse(BaseModel):
                     "task_type": "discover_assets",
                     "status": "pending",
                     "priority": 50,
-                    "assigned_agent_id": "agent-mumbai-01",
+                    "assigned_agent_id": _AGENT_ID,
                     "attempt_count": 0,
                     "max_attempts": 3,
                     "retry_eligible": False,

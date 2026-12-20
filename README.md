@@ -7,13 +7,16 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 12, agent registration and identity. PostgreSQL/Redis services,
+> **Status:** Day 13, Scanner Agent communication API. PostgreSQL/Redis services,
 > schema and migrations exist. The Core manages scan lifecycles and persistent scan
 > tasks (claiming, retries, audit; no execution yet), creates and cancels a scan's tasks
 > atomically, and exposes them through an OIDC/JWT-authenticated, tenant-isolated REST
 > API under `/api/v1`. Scanner Agents are registered by certificate fingerprint, approved
 > under a four-eyes rule, activated and revoked by operators, and authenticated through
 > a mutual-TLS verification contract ([docs/agent-registry.md](docs/agent-registry.md)).
+> Registered agents check in, send heartbeats, and retrieve, claim, start and report
+> their tasks through `/api/v1/agent` behind a trusted-proxy mTLS boundary
+> ([docs/agents.md](docs/agents.md)).
 > The
 > Scanner Agent reads PostgreSQL, MySQL and Amazon S3 through one connector contract,
 > detects seven personal-data categories, validates checksums, masks values, scores
@@ -107,6 +110,7 @@ Runs **inside the client's environment**.
 ├── backend/              # Central Discovery Core (Python package)
 │   ├── api/              #   FastAPI app (main.py), auth, errors, v1 scan/task/agent routes
 │   ├── agent_registry/   #   agent identities: certificates, lifecycle, mTLS authenticator
+│   ├── agent_gateway/    #   agent check-in/heartbeat/task operations on the task service
 │   ├── common/           #   settings (config.py) and shared utilities
 │   ├── orchestrator/     #   scan + task state machines, services, coordinator, progress
 │   ├── store/            #   database layer
@@ -135,7 +139,8 @@ Runs **inside the client's environment**.
 │                         # confidence-scoring-and-evaluation.md, evaluation/day5-baseline.md
 │                         # week1-demo-note.md, roadmap.md, s3-connector.md,
 │                         # connector-architecture.md, scan-orchestrator.md, scan-tasks.md,
-│                         # scan-task-coordination.md, api.md, agent-registry.md
+│                         # scan-task-coordination.md, api.md, agent-registry.md,
+│                         # agents.md
 ├── scripts/
 ├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8 (+ optional MySQL test source)
 ├── alembic.ini           # Alembic config (DB URL comes from settings, not this file)

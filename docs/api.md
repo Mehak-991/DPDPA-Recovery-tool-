@@ -11,8 +11,15 @@ Day 12 adds the **agent administration** endpoints (`/api/v1/agents`, see
 [Agents](#agents) and [agent-registry.md](agent-registry.md)). They are for human
 operators and use the same OIDC/JWT authentication.
 
-**Not included:** agent-facing endpoints (claim/start/complete, polling, heartbeats),
-workers, queues, scheduling and UI. These are later roadmap stages.
+Day 13 adds the **agent communication** endpoints under `/api/v1/agent` (check-in,
+heartbeat, task retrieval, claiming, start, release and status reports), called by
+Scanner Agents with mutual-TLS client certificates, not bearer tokens. They are
+documented in [agents.md](agents.md), together with the trusted-proxy contract. Day 13
+also adds `POST /api/v1/scans/{scan_id}/start`, and the assign endpoint now requires a
+registered agent.
+
+**Not included:** workers, queues, scheduling, scanner execution, result ingestion and
+UI. These are later roadmap stages.
 
 Code: `backend/api/auth.py`, `backend/api/errors.py`, `backend/api/v1/routes.py` and
 `backend/api/v1/schemas.py`.
@@ -74,10 +81,11 @@ that is missing and one that belongs to another tenant both give the same
 | `POST /api/v1/scans` | `scans:write` | `201` + `Location` | 400, 401, 403, 422, 503 |
 | `GET /api/v1/scans` | `scans:read` | `200` page | 401, 403, 422, 503 |
 | `GET /api/v1/scans/{scan_id}` | `scans:read` | `200` | 401, 403, 404, 422, 503 |
+| `POST /api/v1/scans/{scan_id}/start` | `scans:write` | `200` | 401, 403, 404, 409, 422, 503 |
 | `POST /api/v1/scans/{scan_id}/cancel` | `scans:write` | `200` | 401, 403, 404, 409, 422, 503 |
 | `GET /api/v1/scans/{scan_id}/tasks` | `tasks:read` | `200` page | 401, 403, 404, 422, 503 |
 | `GET /api/v1/tasks/{task_id}` | `tasks:read` | `200` | 401, 403, 404, 422, 503 |
-| `POST /api/v1/tasks/{task_id}/assign` | `tasks:write` | `200` | 401, 403, 404, 409, 422, 503 |
+| `POST /api/v1/tasks/{task_id}/assign` | `tasks:write` | `200` | 400, 401, 403, 404, 409, 422, 503 |
 | `POST /api/v1/tasks/{task_id}/cancel` | `tasks:write` | `200` | 401, 403, 404, 409, 422, 503 |
 | `POST /api/v1/agents` | `agents:write` | `201` + `Location` | 400, 401, 403, 409, 422, 503 |
 | `GET /api/v1/agents` | `agents:read` | `200` page | 401, 403, 422, 503 |
@@ -135,6 +143,17 @@ Location: /api/v1/scans/7d0c4a3e-5b8f-4f8e-9a51-2f6d1c9b0e11
 {"total": 37, "limit": 20, "offset": 0, "items": [{ "id": "…", "status": "running", "…": "…" }]}
 ```
 
+### Start a scan
+
+`POST /api/v1/scans/{scan_id}/start` moves a scan from `pending` to `running`. It uses
+`ScanTaskCoordinator.start_scan`, so the initial tasks are guaranteed to exist in the
+same transaction. Agents can start and complete tasks only of a running scan. Starting
+again gives `409 scan_already_running`; a finished scan gives `409`.
+
+```json
+{"scan": {"id": "…", "status": "running", "…": "…"}, "created_task_ids": []}
+```
+
 ### Cancel a scan
 
 Uses `ScanTaskCoordinator.cancel_scan` (Day 10 rules):
@@ -178,13 +197,15 @@ can be sensitive.
 }
 ```
 
-**Assign** (`{"agent_id": "agent-mumbai-01"}`) reserves a **pending** task for one agent,
-using the existing `assign_task` rules:
+**Assign** (`{"agent_id": "5b7e2f90-3c1d-4a8e-b6f4-9d2c0e1a7b33"}`) reserves a
+**pending** task for one agent, using the existing `assign_task` rules:
 * repeating it for the same agent returns `changed: false`;
 * other states give `409`;
-* the agent id must match `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`, otherwise `422`.
+* since Day 13, `agent_id` must be the UUID of an **approved, non-revoked agent of the
+  caller's tenant**. A non-UUID gives `422`; an unknown, pending, revoked or other
+  tenant's agent gives `400 agent_not_assignable`.
 
-No agent is contacted or registered.
+The agent is not contacted; it sees the reservation through `GET /api/v1/agent/tasks`.
 
 **Cancel** works on pending, claimed and running tasks. A repeat returns
 `changed: false`; completed or failed tasks give `409`.
@@ -246,13 +267,13 @@ Every error has the same body and an `X-Request-ID` header:
 
 | Status | `code` examples | When |
 | ------ | --------------- | ---- |
-| 400 | `invalid_data_source`, `invalid_scan_configuration`, `invalid_task_configuration`, `invalid_certificate`, `invalid_agent_input` | domain validation |
-| 401 | `unauthenticated`, `invalid_token` | missing, malformed, expired or untrusted token (`WWW-Authenticate: Bearer`) |
+| 400 | `invalid_data_source`, `invalid_scan_configuration`, `invalid_task_configuration`, `invalid_certificate`, `invalid_agent_input`, `agent_not_assignable` | domain validation |
+| 401 | `unauthenticated`, `invalid_token`, `agent_unauthenticated` | missing, malformed, expired or untrusted token (`WWW-Authenticate: Bearer`); agent endpoints: any certificate authentication failure (one generic answer) |
 | 403 | `insufficient_scope`, `tenant_not_provisioned`, `four_eyes_required` | authenticated but not allowed |
 | 404 | `scan_not_found`, `task_not_found`, `agent_not_found`, `not_found` | missing, or another tenant's |
 | 409 | `scan_already_completed`, `cancellation_not_permitted`, `invalid_task_transition`, … | lifecycle conflict (existing domain codes) |
 | 422 | `validation_error` | bad UUID, enum, bounds or body. `details` lists `loc`, `type` and `msg`; **the submitted value is never echoed** |
-| 503 | `service_unavailable` (`Retry-After: 1`), `authentication_not_configured`, `authentication_unavailable` | database failure or lock timeout (nothing committed), auth unavailable |
+| 503 | `service_unavailable` (`Retry-After: 1`), `authentication_not_configured`, `authentication_unavailable`, `agent_authentication_not_configured` | database failure or lock timeout (nothing committed), auth unavailable |
 | 500 | `internal_error` | unexpected error |
 
 Responses never contain stack traces, SQL, driver messages, `cause_type`, tokens or

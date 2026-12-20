@@ -11,9 +11,10 @@ used for mutual TLS (architecture requirement). Day 12 provides:
   and its tenant;
 * OIDC-protected admin endpoints under `/api/v1/agents` (see [api.md](api.md#agents)).
 
-**Not included (later days):** any agent-facing endpoint, task polling or claiming
-through agents, heartbeats, workers, queues, scanner execution or installation
-packages. Nothing in this package talks to an agent.
+**Not included on Day 12:** any agent-facing endpoint. Day 13 adds them (check-in,
+heartbeat and task operations; see [agents.md](agents.md)). Workers, queues, scanner
+execution and installation packages remain later stages. Nothing in this package
+talks to an agent.
 
 Code: `backend/agent_registry/` (`certificates.py`, `state_machine.py`, `service.py`,
 `authentication.py`, `errors.py`), `backend/store/models/agent.py`,
@@ -143,8 +144,9 @@ any agent-facing endpoint is added, the deployment must provide:
    * the Core must be reachable **only** through that proxy;
    * the proxy must strip any client-supplied copy of the header.
 
-Until all three exist, `AgentAuthenticator` is a tested verification service with no
-HTTP entry point. No fake mTLS or header trust was added.
+Day 13 adds the HTTP entry point. It accepts the certificate header only from
+configured trusted proxy addresses and fails closed when none are configured (see
+[agents.md](agents.md#mtls-infrastructure-requirements)).
 
 ### Registration certificate checks
 
@@ -161,9 +163,9 @@ Error messages never echo the input.
 
 ## Known limitations
 
-* **`assign_task` is not linked yet.** The Day 9/11 task assignment still accepts any
-  well-formed `agent_id` string. It will be linked to registered, active agents when
-  the agent-facing task API arrives.
+* **`assign_task` linking (resolved on Day 13).** The operator assign endpoint now
+  requires an approved, non-revoked agent of the caller's tenant. The service-level
+  `ScanTaskService.assign_task` stays generic (see [agents.md](agents.md)).
 * **No certificate rotation flow.** To rotate, register the new certificate as a new
   agent and revoke the old one with `superseded`.
 * **No CRL/OCSP in the Core.** Revocation of a CA-issued certificate must be enforced at

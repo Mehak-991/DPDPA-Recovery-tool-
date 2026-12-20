@@ -52,6 +52,17 @@ from backend.store.models import Agent, AgentOperationalStatus, AgentRegistratio
 DEFAULT_LAST_SEEN_INTERVAL: Final = timedelta(seconds=60)
 
 
+def agent_status_failure(agent: Agent) -> AgentAuthFailure | None:
+    """Why ``agent`` may not act now, or ``None`` when it is approved and active."""
+    if agent.registration_status is AgentRegistrationStatus.REVOKED:
+        return AgentAuthFailure.REVOKED
+    if agent.registration_status is not AgentRegistrationStatus.APPROVED:
+        return AgentAuthFailure.NOT_APPROVED
+    if agent.operational_status is not AgentOperationalStatus.ACTIVE:
+        return AgentAuthFailure.INACTIVE
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class AgentPrincipal:
     """An authenticated Scanner Agent. Tenant and id come from the registry."""
@@ -126,12 +137,9 @@ class AgentAuthenticator:
                     or agent.cert_not_after != identity.not_after
                 ):
                     raise AgentAuthenticationError(AgentAuthFailure.CERTIFICATE_MISMATCH)
-                if agent.registration_status is AgentRegistrationStatus.REVOKED:
-                    raise AgentAuthenticationError(AgentAuthFailure.REVOKED)
-                if agent.registration_status is not AgentRegistrationStatus.APPROVED:
-                    raise AgentAuthenticationError(AgentAuthFailure.NOT_APPROVED)
-                if agent.operational_status is not AgentOperationalStatus.ACTIVE:
-                    raise AgentAuthenticationError(AgentAuthFailure.INACTIVE)
+                failure = agent_status_failure(agent)
+                if failure is not None:
+                    raise AgentAuthenticationError(failure)
                 principal = AgentPrincipal(agent.id, agent.tenant_id, identity.fingerprint_sha256)
                 stale = agent.last_seen_at is None or (
                     agent.last_seen_at < now - self._last_seen_interval

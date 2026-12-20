@@ -31,6 +31,7 @@ from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from backend.agent_registry.errors import (
+    AgentAuthenticationError,
     AgentConflictError,
     AgentNotFoundError,
     AgentPersistenceError,
@@ -169,11 +170,24 @@ def _agent_error(request: Request, exc: Exception) -> Response:
             "The operation could not be completed and nothing was changed; retry later.",
             headers={"Retry-After": "1"},
         )
+    if isinstance(exc, AgentAuthenticationError):
+        # One answer for every reason (unknown, inactive, revoked, mismatch, wrong
+        # tenant), so callers cannot probe agent states. The reason is a fixed keyword.
+        logger.warning(
+            "agent authentication rejected reason=%s request_id=%s",
+            exc.reason.value,
+            _request_id(request),
+        )
+        return error_response(
+            request,
+            status.HTTP_401_UNAUTHORIZED,
+            "agent_unauthenticated",
+            "Agent authentication failed",
+        )
     for kind, status_code in _AGENT_STATUS:
         if isinstance(exc, kind):
             return error_response(request, status_code, exc.code, str(exc))
-    # AgentAuthenticationError and anything new: never reveal details to callers.
-    return _unexpected(request, exc)
+    return _unexpected(request, exc)  # anything new: never reveal details to callers
 
 
 def _api_error(request: Request, exc: Exception) -> Response:

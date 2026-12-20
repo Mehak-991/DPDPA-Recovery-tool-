@@ -2,8 +2,8 @@
 
 Core-side coordination only: no task is executed here, nothing connects to a client
 data source, and nothing is pushed to an agent. Agents *pull* work by claiming tasks
-through the (future) authenticated agent API, which passes the agent id it
-authenticated to this service.
+through the authenticated agent API (``backend.agent_gateway``, Day 13), which passes
+the agent id it authenticated to this service.
 
 Guarantees:
 
@@ -103,6 +103,32 @@ def _require_agent_id(agent_id: object) -> str:
             "letter or digit"
         )
     return agent_id
+
+
+def _task_types(task_types: Iterable[TaskType] | None) -> list[TaskType] | None:
+    try:
+        return [TaskType(t) for t in task_types] if task_types is not None else None
+    except ValueError:
+        raise InvalidTaskConfigurationError("task_types contains an unknown task type") from None
+
+
+def _failure(
+    category: FailureCategory | str, failure_code: str | None
+) -> tuple[FailureCategory, str | None]:
+    """Validate a reported failure: an enumerated category and an optional short code."""
+    try:
+        failure = FailureCategory(category)
+    except ValueError:
+        raise InvalidTaskConfigurationError(
+            f"category must be one of: {', '.join(c.value for c in FailureCategory)}"
+        ) from None
+    if failure_code is not None and (
+        not isinstance(failure_code, str) or not _DETAIL_CODE_RE.fullmatch(failure_code)
+    ):
+        raise InvalidTaskConfigurationError(
+            "failure_code must be 1-64 characters of letters, digits and . _ : -"
+        )
+    return failure, failure_code
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,25 +439,36 @@ class ScanTaskService:
         agent_id = _require_agent_id(agent_id)
         actor = _require_actor(actor)
         with self._transaction() as session:
-            task = self._locked_task(session, task_id, tenant_id)
-            if task.status is not TaskStatus.PENDING:
-                raise InvalidTaskTransitionError(
-                    task.status.value, task.status.value, "Only pending tasks can be assigned"
-                )
-            if task.assigned_agent_id == agent_id:
-                return _view(task, changed=False)
-            previous = task.assigned_agent_id
-            task.assigned_agent_id = agent_id
-            self._audit(
-                session,
-                task,
-                TASK_AUDIT_ACTIONS["assign"],
-                actor,
-                {"agent_id": agent_id, "previous_agent_id": previous},
+            return self._assign_in(session, task_id, tenant_id, agent_id, actor)
+
+    def _assign_in(
+        self,
+        session: Session,
+        task_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        agent_id: str,
+        actor: str,
+    ) -> TaskView:
+        """:meth:`assign_task` inside the caller's transaction (arguments validated)."""
+        task = self._locked_task(session, task_id, tenant_id)
+        if task.status is not TaskStatus.PENDING:
+            raise InvalidTaskTransitionError(
+                task.status.value, task.status.value, "Only pending tasks can be assigned"
             )
-            session.flush()
-            session.refresh(task)
-            return _view(task)
+        if task.assigned_agent_id == agent_id:
+            return _view(task, changed=False)
+        previous = task.assigned_agent_id
+        task.assigned_agent_id = agent_id
+        self._audit(
+            session,
+            task,
+            TASK_AUDIT_ACTIONS["assign"],
+            actor,
+            {"agent_id": agent_id, "previous_agent_id": previous},
+        )
+        session.flush()
+        session.refresh(task)
+        return _view(task)
 
     def cancel_task(self, task_id: uuid.UUID, *, tenant_id: uuid.UUID, actor: str) -> TaskView:
         """Cancel a pending, claimed or running task. Repeating it is idempotent."""
@@ -517,6 +554,10 @@ class ScanTaskService:
             )
 
     # ------------------------------------------------------------------ agent operations
+    #
+    # Each public method validates its arguments and runs one transaction. The ``_*_in``
+    # variants hold the logic and run inside a caller's transaction, so the agent API can
+    # combine them with an agent-identity lock without duplicating any rule.
 
     def claim_task(self, task_id: uuid.UUID, *, tenant_id: uuid.UUID, agent_id: str) -> TaskView:
         """Claim a specific ``pending`` task for ``agent_id``.
@@ -532,36 +573,41 @@ class ScanTaskService:
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
         with self._transaction() as session:
-            task = self._locked_task(session, task_id, tenant_id)
-            if task.status in (TaskStatus.CLAIMED, TaskStatus.RUNNING):
-                if task.assigned_agent_id != agent_id:
-                    raise TaskAlreadyClaimedError(
-                        task.status.value, TaskStatus.CLAIMED.value, "Task is held by another agent"
-                    )
-                if task.status is TaskStatus.CLAIMED:
-                    return _view(task, changed=False)
-            if task.status is TaskStatus.PENDING:
-                if task.assigned_agent_id not in (None, agent_id):
-                    raise TaskAlreadyClaimedError(
-                        task.status.value,
-                        TaskStatus.CLAIMED.value,
-                        "Task is reserved for another agent",
-                    )
-                if task.next_retry_at is not None and task.next_retry_at > self._now():
-                    raise TaskNotReadyError(
-                        task.status.value, TaskStatus.CLAIMED.value, "Task retry time not reached"
-                    )
-                scan = self._scan(session, task.scan_id, tenant_id)
-                if scan.status not in repo.OPEN_SCAN_STATES:
-                    raise InvalidTaskTransitionError(
-                        task.status.value,
-                        TaskStatus.CLAIMED.value,
-                        f"Cannot claim a task of a {scan.status.value} scan",
-                    )
-                task.assigned_agent_id = agent_id
-            return self._apply(
-                session, task, TaskEvent.CLAIM, f"agent:{agent_id}", {"agent_id": agent_id}
-            )
+            return self._claim_in(session, task_id, tenant_id, agent_id)
+
+    def _claim_in(
+        self, session: Session, task_id: uuid.UUID, tenant_id: uuid.UUID, agent_id: str
+    ) -> TaskView:
+        task = self._locked_task(session, task_id, tenant_id)
+        if task.status in (TaskStatus.CLAIMED, TaskStatus.RUNNING):
+            if task.assigned_agent_id != agent_id:
+                raise TaskAlreadyClaimedError(
+                    task.status.value, TaskStatus.CLAIMED.value, "Task is held by another agent"
+                )
+            if task.status is TaskStatus.CLAIMED:
+                return _view(task, changed=False)
+        if task.status is TaskStatus.PENDING:
+            if task.assigned_agent_id not in (None, agent_id):
+                raise TaskAlreadyClaimedError(
+                    task.status.value,
+                    TaskStatus.CLAIMED.value,
+                    "Task is reserved for another agent",
+                )
+            if task.next_retry_at is not None and task.next_retry_at > self._now():
+                raise TaskNotReadyError(
+                    task.status.value, TaskStatus.CLAIMED.value, "Task retry time not reached"
+                )
+            scan = self._scan(session, task.scan_id, tenant_id)
+            if scan.status not in repo.OPEN_SCAN_STATES:
+                raise InvalidTaskTransitionError(
+                    task.status.value,
+                    TaskStatus.CLAIMED.value,
+                    f"Cannot claim a task of a {scan.status.value} scan",
+                )
+            task.assigned_agent_id = agent_id
+        return self._apply(
+            session, task, TaskEvent.CLAIM, f"agent:{agent_id}", {"agent_id": agent_id}
+        )
 
     def claim_next_task(
         self,
@@ -575,29 +621,34 @@ class ScanTaskService:
         return ``None``. Concurrent agents never receive the same task."""
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
-        try:
-            types = [TaskType(t) for t in task_types] if task_types is not None else None
-        except ValueError:
-            raise InvalidTaskConfigurationError(
-                "task_types contains an unknown task type"
-            ) from None
+        types = _task_types(task_types)
         if scan_id is not None:
             scan_id = _require_uuid("scan_id", scan_id)
         with self._transaction() as session:
-            task = repo.next_claimable(
-                session,
-                tenant_id=tenant_id,
-                agent_id=agent_id,
-                now=self._now(),
-                task_types=types,
-                scan_id=scan_id,
-            )
-            if task is None:
-                return None
-            task.assigned_agent_id = agent_id
-            return self._apply(
-                session, task, TaskEvent.CLAIM, f"agent:{agent_id}", {"agent_id": agent_id}
-            )
+            return self._claim_next_in(session, tenant_id, agent_id, types, scan_id)
+
+    def _claim_next_in(
+        self,
+        session: Session,
+        tenant_id: uuid.UUID,
+        agent_id: str,
+        task_types: list[TaskType] | None,
+        scan_id: uuid.UUID | None,
+    ) -> TaskView | None:
+        task = repo.next_claimable(
+            session,
+            tenant_id=tenant_id,
+            agent_id=agent_id,
+            now=self._now(),
+            task_types=task_types,
+            scan_id=scan_id,
+        )
+        if task is None:
+            return None
+        task.assigned_agent_id = agent_id
+        return self._apply(
+            session, task, TaskEvent.CLAIM, f"agent:{agent_id}", {"agent_id": agent_id}
+        )
 
     def start_task(self, task_id: uuid.UUID, *, tenant_id: uuid.UUID, agent_id: str) -> TaskView:
         """``claimed → running`` by the holder; consumes one attempt. The scan must be
@@ -606,27 +657,32 @@ class ScanTaskService:
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
         with self._transaction() as session:
-            task = self._locked_task(session, task_id, tenant_id)
-            self._require_owner(task, agent_id)
-            if task.status is TaskStatus.CLAIMED:
-                scan = self._scan(session, task.scan_id, tenant_id)
-                if scan.status is not ScanStatus.RUNNING:
-                    raise InvalidTaskTransitionError(
-                        task.status.value,
-                        TaskStatus.RUNNING.value,
-                        f"Cannot start a task while its scan is {scan.status.value}",
-                    )
-                if task.attempt_count >= task.max_attempts:
-                    raise TaskRetryLimitReachedError(
-                        task.status.value, TaskStatus.RUNNING.value, "No attempts left"
-                    )
-            return self._apply(
-                session,
-                task,
-                TaskEvent.START,
-                f"agent:{agent_id}",
-                {"agent_id": agent_id, "attempt": task.attempt_count + 1},
-            )
+            return self._start_in(session, task_id, tenant_id, agent_id)
+
+    def _start_in(
+        self, session: Session, task_id: uuid.UUID, tenant_id: uuid.UUID, agent_id: str
+    ) -> TaskView:
+        task = self._locked_task(session, task_id, tenant_id)
+        self._require_owner(task, agent_id)
+        if task.status is TaskStatus.CLAIMED:
+            scan = self._scan(session, task.scan_id, tenant_id)
+            if scan.status is not ScanStatus.RUNNING:
+                raise InvalidTaskTransitionError(
+                    task.status.value,
+                    TaskStatus.RUNNING.value,
+                    f"Cannot start a task while its scan is {scan.status.value}",
+                )
+            if task.attempt_count >= task.max_attempts:
+                raise TaskRetryLimitReachedError(
+                    task.status.value, TaskStatus.RUNNING.value, "No attempts left"
+                )
+        return self._apply(
+            session,
+            task,
+            TaskEvent.START,
+            f"agent:{agent_id}",
+            {"agent_id": agent_id, "attempt": task.attempt_count + 1},
+        )
 
     def complete_task(self, task_id: uuid.UUID, *, tenant_id: uuid.UUID, agent_id: str) -> TaskView:
         """``running → completed`` by the holder. Repeating it is idempotent.
@@ -637,18 +693,29 @@ class ScanTaskService:
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
         with self._transaction() as session:
-            task = self._locked_task(session, task_id, tenant_id)
-            self._require_owner(task, agent_id)
-            if task.status is TaskStatus.RUNNING:
-                scan = self._scan(session, task.scan_id, tenant_id)
-                if scan.status is not ScanStatus.RUNNING:
-                    raise InvalidTaskTransitionError(
-                        task.status.value,
-                        TaskStatus.COMPLETED.value,
-                        f"Cannot complete a task while its scan is {scan.status.value}",
-                    )
-            return self._apply(
-                session, task, TaskEvent.COMPLETE, f"agent:{agent_id}", {"agent_id": agent_id}
+            return self._complete_in(session, task_id, tenant_id, agent_id)
+
+    def _complete_in(
+        self, session: Session, task_id: uuid.UUID, tenant_id: uuid.UUID, agent_id: str
+    ) -> TaskView:
+        task = self._locked_task(session, task_id, tenant_id)
+        self._require_owner(task, agent_id)
+        if task.status is TaskStatus.RUNNING:
+            self._require_running_scan(session, task, tenant_id, TaskStatus.COMPLETED)
+        return self._apply(
+            session, task, TaskEvent.COMPLETE, f"agent:{agent_id}", {"agent_id": agent_id}
+        )
+
+    def _require_running_scan(
+        self, session: Session, task: ScanTask, tenant_id: uuid.UUID, target: TaskStatus
+    ) -> None:
+        scan = self._scan(session, task.scan_id, tenant_id)
+        if scan.status is not ScanStatus.RUNNING:
+            verb = "complete" if target is TaskStatus.COMPLETED else "fail"
+            raise InvalidTaskTransitionError(
+                task.status.value,
+                target.value,
+                f"Cannot {verb} a task while its scan is {scan.status.value}",
             )
 
     def fail_task(
@@ -661,40 +728,44 @@ class ScanTaskService:
         failure_code: str | None = None,
     ) -> TaskView:
         """``running → failed`` by the holder, with a safe category and optional short code
-        (free text and raw messages are rejected). Repeating it is idempotent."""
+        (free text and raw messages are rejected). Repeating it is idempotent.
+
+        Like completion, the scan must still be running (Day 13): a task of a cancelled
+        or finished scan cannot report a failure."""
         task_id = _require_uuid("task_id", task_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
-        try:
-            failure = FailureCategory(category)
-        except ValueError:
-            raise InvalidTaskConfigurationError(
-                f"category must be one of: {', '.join(c.value for c in FailureCategory)}"
-            ) from None
-        if failure_code is not None and (
-            not isinstance(failure_code, str) or not _DETAIL_CODE_RE.fullmatch(failure_code)
-        ):
-            raise InvalidTaskConfigurationError(
-                "failure_code must be 1-64 characters of letters, digits and . _ : -"
-            )
+        failure, failure_code = _failure(category, failure_code)
         with self._transaction() as session:
-            task = self._locked_task(session, task_id, tenant_id)
-            self._require_owner(task, agent_id)
-            if task.status is TaskStatus.RUNNING:
-                task.failure_category = failure
-                task.failure_code = failure_code
-            return self._apply(
-                session,
-                task,
-                TaskEvent.FAIL,
-                f"agent:{agent_id}",
-                {
-                    "agent_id": agent_id,
-                    "failure_category": failure.value,
-                    "failure_code": failure_code,
-                    "retry_eligible": task.attempt_count < task.max_attempts,
-                },
-            )
+            return self._fail_in(session, task_id, tenant_id, agent_id, failure, failure_code)
+
+    def _fail_in(
+        self,
+        session: Session,
+        task_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        agent_id: str,
+        failure: FailureCategory,
+        failure_code: str | None,
+    ) -> TaskView:
+        task = self._locked_task(session, task_id, tenant_id)
+        self._require_owner(task, agent_id)
+        if task.status is TaskStatus.RUNNING:
+            self._require_running_scan(session, task, tenant_id, TaskStatus.FAILED)
+            task.failure_category = failure
+            task.failure_code = failure_code
+        return self._apply(
+            session,
+            task,
+            TaskEvent.FAIL,
+            f"agent:{agent_id}",
+            {
+                "agent_id": agent_id,
+                "failure_category": failure.value,
+                "failure_code": failure_code,
+                "retry_eligible": task.attempt_count < task.max_attempts,
+            },
+        )
 
     def release_task(self, task_id: uuid.UUID, *, tenant_id: uuid.UUID, agent_id: str) -> TaskView:
         """``claimed → pending`` by the holder (back to the pool; any reservation is
@@ -703,11 +774,16 @@ class ScanTaskService:
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
         with self._transaction() as session:
-            task = self._locked_task(session, task_id, tenant_id)
-            self._require_owner(task, agent_id)
-            return self._apply(
-                session, task, TaskEvent.RELEASE, f"agent:{agent_id}", {"agent_id": agent_id}
-            )
+            return self._release_in(session, task_id, tenant_id, agent_id)
+
+    def _release_in(
+        self, session: Session, task_id: uuid.UUID, tenant_id: uuid.UUID, agent_id: str
+    ) -> TaskView:
+        task = self._locked_task(session, task_id, tenant_id)
+        self._require_owner(task, agent_id)
+        return self._apply(
+            session, task, TaskEvent.RELEASE, f"agent:{agent_id}", {"agent_id": agent_id}
+        )
 
     # ------------------------------------------------------------------ queries
 

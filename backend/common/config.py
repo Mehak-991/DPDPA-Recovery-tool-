@@ -48,6 +48,17 @@ class Settings(BaseSettings):
     auth_tenant_claim: str = "tenant_id"
     auth_leeway_seconds: int = 30
 
+    # Scanner Agent authentication: mutual TLS terminated by a trusted reverse proxy,
+    # which forwards the verified client certificate in a header. The headers are
+    # honoured ONLY when the TCP peer is one of these proxies. Empty (the default) means
+    # agent authentication is not configured: every agent endpoint fails closed (503).
+    agent_mtls_trusted_proxies: list[str] = []
+    """CIDRs or addresses of the TLS-terminating proxies, e.g. ["10.0.5.10/32"]."""
+    agent_mtls_cert_header: str = "X-Client-Cert"
+    """URL-encoded PEM of the verified client certificate (nginx $ssl_client_escaped_cert)."""
+    agent_mtls_verify_header: str = "X-Client-Verify"
+    """The proxy's verification result; must be exactly SUCCESS ($ssl_client_verify)."""
+
 
 @lru_cache
 def get_settings() -> Settings:

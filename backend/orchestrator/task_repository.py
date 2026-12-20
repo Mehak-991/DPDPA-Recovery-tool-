@@ -20,13 +20,15 @@ the two cannot deadlock.
 import uuid
 from collections.abc import Iterable, Sequence
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from backend.store.models import Scan, ScanStatus, ScanTask, TaskStatus, TaskType
+from backend.store.models import DataSource, Scan, ScanStatus, ScanTask, TaskStatus, TaskType
 
 OPEN_SCAN_STATES = (ScanStatus.PENDING, ScanStatus.RUNNING)
+OPEN_TASK_STATES = (TaskStatus.PENDING, TaskStatus.CLAIMED, TaskStatus.RUNNING)
 
 
 def get_task(
@@ -138,3 +140,77 @@ def next_claimable(
     if scan_id is not None:
         stmt = stmt.where(ScanTask.scan_id == scan_id)
     return session.scalars(stmt).one_or_none()
+
+
+def _available_to_agents(now: datetime) -> Any:
+    """Unassigned pending tasks of an open scan whose retry time has been reached:
+    the pool any agent of the tenant may claim (same rule as :func:`next_claimable`)."""
+    return and_(
+        ScanTask.status == TaskStatus.PENDING,
+        ScanTask.assigned_agent_id.is_(None),
+        or_(ScanTask.next_retry_at.is_(None), ScanTask.next_retry_at <= now),
+        Scan.status.in_(OPEN_SCAN_STATES),
+    )
+
+
+def page_for_agent(
+    session: Session,
+    tenant_id: uuid.UUID,
+    agent_id: str,
+    *,
+    now: datetime,
+    statuses: Iterable[TaskStatus],
+    task_types: Iterable[TaskType] | None,
+    include_available: bool,
+    limit: int,
+    offset: int,
+) -> tuple[Sequence[tuple[ScanTask, uuid.UUID, str]], int]:
+    """Tasks visible to one agent, with their scan's source id and type.
+
+    Visible: tasks assigned to (reserved for, claimed or run by) ``agent_id`` in
+    ``statuses``, plus, when ``include_available`` and ``pending`` is requested, the
+    tenant's claimable pool. Order: priority desc, created_at, id.
+    """
+    wanted = list(statuses)
+    visible = and_(ScanTask.assigned_agent_id == agent_id, ScanTask.status.in_(wanted))
+    if include_available and TaskStatus.PENDING in wanted:
+        visible = or_(visible, _available_to_agents(now))
+    conditions = [ScanTask.tenant_id == tenant_id, visible]
+    if task_types is not None:
+        conditions.append(ScanTask.task_type.in_(list(task_types)))
+    base = (
+        select(ScanTask, Scan.source_id, DataSource.type)
+        .join(Scan, Scan.id == ScanTask.scan_id)
+        .join(DataSource, DataSource.id == Scan.source_id)
+        .where(*conditions)
+    )
+    total = session.scalar(select(func.count()).select_from(base.subquery())) or 0
+    rows = session.execute(
+        base.order_by(ScanTask.priority.desc(), ScanTask.created_at, ScanTask.id)
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return [(task, source_id, source_type) for task, source_id, source_type in rows], int(total)
+
+
+def is_available_to_agents(session: Session, task: ScanTask, now: datetime) -> bool:
+    """Whether ``task`` is in the tenant's claimable pool (see :func:`page_for_agent`)."""
+    found = session.scalar(
+        select(func.count())
+        .select_from(ScanTask)
+        .join(Scan, Scan.id == ScanTask.scan_id)
+        .where(ScanTask.id == task.id, _available_to_agents(now))
+    )
+    return bool(found)
+
+
+def source_of_scan(
+    session: Session, scan_id: uuid.UUID, tenant_id: uuid.UUID
+) -> tuple[uuid.UUID, str] | None:
+    """The data source id and type of a scan (never names, references or credentials)."""
+    row = session.execute(
+        select(Scan.source_id, DataSource.type)
+        .join(DataSource, DataSource.id == Scan.source_id)
+        .where(Scan.id == scan_id, Scan.tenant_id == tenant_id)
+    ).first()
+    return (row[0], row[1]) if row is not None else None

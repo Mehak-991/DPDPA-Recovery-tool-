@@ -80,8 +80,20 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   audited events, an `AgentAuthenticator` for the mutual TLS contract, and OIDC-protected
   admin endpoints ([agent-registry.md](agent-registry.md)). Still pending:
   * mTLS infrastructure: agent CA, TLS terminator, trusted certificate hand-off;
-  * agent-facing endpoints (task polling and claiming), heartbeats and monitoring;
-  * linking `assign_task` to registered, active agents;
   * certificate rotation.
+* **Agent communication API (Day 13, done).** `/api/v1/agent` endpoints:
+  * check-in, heartbeat (throttled audit), task retrieval;
+  * claim/acknowledge, start, release and status reports.
+
+  They sit behind a trusted-proxy mTLS boundary that fails closed, re-check the agent
+  under a row lock in every transaction, and reuse the existing task service. Also new:
+  operator scan start, and assignment limited to registered agents; no migration
+  ([agents.md](agents.md)). Still pending:
+  * mTLS infrastructure;
+  * lease timeouts and automatic release of tasks held by lost, deactivated or revoked
+    agents;
+  * liveness evaluation;
+  * agent-to-data-source binding;
+  * result ingestion and scanner execution.
 * **End to end.** Driving connectors through the registry from dispatched scans,
   agent-to-Core transport with authentication, and console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).

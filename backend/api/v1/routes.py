@@ -15,6 +15,7 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Path, Query, Response, status
 from sqlalchemy.orm import Session, sessionmaker
 
+from backend.agent_gateway import assign_task_to_agent
 from backend.api.auth import (
     SCOPE_SCANS_READ,
     SCOPE_SCANS_WRITE,
@@ -31,6 +32,7 @@ from backend.api.v1.schemas import (
     ScanCreatedResponse,
     ScanPage,
     ScanResponse,
+    ScanStartedResponse,
     TaskActionResponse,
     TaskPage,
     TaskResponse,
@@ -159,6 +161,24 @@ def get_scan(scan_id: ScanId, principal: ScansReader, coord: Coordinator) -> Sca
 
 
 @router.post(
+    "/scans/{scan_id}/start",
+    tags=["scans"],
+    response_model=ScanStartedResponse,
+    summary="Start a scan",
+    description=(
+        "`pending → running`, making sure the scan's initial tasks exist, in one "
+        "transaction (Day 10 coordinator). Agents can start and complete tasks only of a "
+        "running scan. Starting a running scan answers `409 scan_already_running`; a "
+        "finished scan answers `409`. Requires `scans:write`."
+    ),
+    responses=_errors(401, 403, 404, 409, 422, 503),
+)
+def start_scan(scan_id: ScanId, principal: ScansWriter, coord: Coordinator) -> ScanStartedResponse:
+    result = coord.start_scan(scan_id, tenant_id=principal.tenant_id, actor=principal.actor)
+    return ScanStartedResponse.from_view(result)
+
+
+@router.post(
     "/scans/{scan_id}/cancel",
     tags=["scans"],
     response_model=ScanCancelledResponse,
@@ -242,18 +262,23 @@ def get_task(task_id: TaskId, principal: TasksReader, coord: Coordinator) -> Tas
     response_model=TaskActionResponse,
     summary="Assign a task to an agent",
     description=(
-        "Reserve a `pending` task for one agent, so that only this agent may claim it. "
-        "Assigning it again to the same agent is a no-op (`changed: false`). Tasks that "
-        "are not pending answer `409`. This does not contact or register the agent. "
-        "Requires `tasks:write`."
+        "Reserve a `pending` task for one registered agent, so that only this agent may "
+        "claim it. `agent_id` must be an approved, non-revoked agent of the caller's "
+        "tenant, otherwise `400 agent_not_assignable`. Assigning it again to the same "
+        "agent is a no-op (`changed: false`). Tasks that are not pending answer `409`. "
+        "The agent is not contacted. Requires `tasks:write`."
     ),
-    responses=_errors(401, 403, 404, 409, 422, 503),
+    responses=_errors(400, 401, 403, 404, 409, 422, 503),
 )
 def assign_task(
     task_id: TaskId, body: AssignTaskRequest, principal: TasksWriter, coord: Coordinator
 ) -> TaskActionResponse:
-    view = coord.tasks.assign_task(
-        task_id, tenant_id=principal.tenant_id, agent_id=body.agent_id, actor=principal.actor
+    view = assign_task_to_agent(
+        coord.tasks,
+        task_id,
+        tenant_id=principal.tenant_id,
+        agent_id=body.agent_id,
+        actor=principal.actor,
     )
     return TaskActionResponse.from_view(view)
 
