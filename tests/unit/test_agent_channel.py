@@ -45,6 +45,7 @@ AGENT_CALLS: list[tuple[str, str, Any]] = [
     ("post", f"/api/v1/agent/tasks/{uuid.uuid4()}/start", None),
     ("post", f"/api/v1/agent/tasks/{uuid.uuid4()}/release", None),
     ("post", f"/api/v1/agent/tasks/{uuid.uuid4()}/status", {"status": "completed"}),
+    ("post", f"/api/v1/agent/tasks/{uuid.uuid4()}/lease", None),  # Day 14
 ]
 
 
@@ -258,6 +259,7 @@ def test_openapi_documents_agent_endpoints_without_bearer_security() -> None:
         ("/api/v1/agent/tasks/{task_id}/start", "post"),
         ("/api/v1/agent/tasks/{task_id}/release", "post"),
         ("/api/v1/agent/tasks/{task_id}/status", "post"),
+        ("/api/v1/agent/tasks/{task_id}/lease", "post"),
         ("/api/v1/scans/{scan_id}/start", "post"),
     }
     assert expected <= {(p, m) for p, ops in paths.items() for m in ops}

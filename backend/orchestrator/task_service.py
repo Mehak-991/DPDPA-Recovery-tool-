@@ -19,6 +19,11 @@ Guarantees:
 * **Attempts.** ``start`` consumes one attempt (``attempt_count += 1``, never above
   ``max_attempts``). ``retry`` is allowed only for a failed task with attempts left,
   on a scan that is still open.
+* **Leases (Day 14).** Claiming grants a lease (``lease_expires_at``); starting renews
+  it and the holder may extend it. Once it has expired the holder may only release the
+  task until lease recovery (``backend.agent_gateway.recovery``) takes it back; start,
+  complete, fail, extend and repeat claims raise :class:`TaskLeaseExpiredError`. Expiry
+  never marks a task completed. The lease is cleared whenever ownership ends.
 * **Safe data only.** Failures are an enumerated :class:`FailureCategory` plus an
   optional short code. Parameters are allow-listed. Audit metadata contains ids,
   statuses, counts and categories only.
@@ -44,6 +49,7 @@ from backend.orchestrator.errors import (
     ScanNotFoundError,
     ScanPersistenceError,
     TaskAlreadyClaimedError,
+    TaskLeaseExpiredError,
     TaskNotFoundError,
     TaskNotOwnedError,
     TaskNotReadyError,
@@ -76,8 +82,13 @@ TASK_AUDIT_ACTIONS: Final[dict[str, str]] = {
     TaskEvent.CANCEL: "task.cancelled",
     TaskEvent.RELEASE: "task.released",
     TaskEvent.RETRY: "task.retry_scheduled",
+    "extend": "task.lease_extended",
 }
 MAX_RETRY_DELAY: Final = timedelta(days=30)
+DEFAULT_LEASE: Final = timedelta(seconds=300)
+MIN_LEASE: Final = timedelta(seconds=60)
+MAX_LEASE: Final = timedelta(seconds=3600)
+_OWNED_STATES: Final = (TaskStatus.CLAIMED, TaskStatus.RUNNING)
 _AGENT_ID_RE: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}", re.ASCII)
 
 
@@ -103,6 +114,18 @@ def _require_agent_id(agent_id: object) -> str:
             "letter or digit"
         )
     return agent_id
+
+
+def check_lease_duration(duration: object) -> timedelta:
+    """A lease length within ``MIN_LEASE``..``MAX_LEASE`` (seconds or ``timedelta``)."""
+    if isinstance(duration, int) and not isinstance(duration, bool):
+        duration = timedelta(seconds=duration)
+    if not isinstance(duration, timedelta) or not (MIN_LEASE <= duration <= MAX_LEASE):
+        raise InvalidTaskConfigurationError(
+            f"lease duration must be between {int(MIN_LEASE.total_seconds())} and "
+            f"{int(MAX_LEASE.total_seconds())} seconds"
+        )
+    return duration
 
 
 def _task_types(task_types: Iterable[TaskType] | None) -> list[TaskType] | None:
@@ -150,6 +173,7 @@ class TaskView:
     started_at: datetime | None
     completed_at: datetime | None
     next_retry_at: datetime | None
+    lease_expires_at: datetime | None
     failure_category: FailureCategory | None
     failure_code: str | None
     parameters: Mapping[str, Any] = field(default_factory=dict)
@@ -178,6 +202,7 @@ def _view(task: ScanTask, *, changed: bool = True) -> TaskView:
         started_at=task.started_at,
         completed_at=task.completed_at,
         next_retry_at=task.next_retry_at,
+        lease_expires_at=task.lease_expires_at,
         failure_category=task.failure_category,
         failure_code=task.failure_code,
         parameters=dict(task.parameters or {}),
@@ -195,10 +220,16 @@ class ScanTaskService:
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
+        lease_duration: timedelta = DEFAULT_LEASE,
     ) -> None:
         self._session_factory = session_factory
         self._clock = clock
         self._lock_timeout_ms = lock_timeout_ms
+        self._lease = check_lease_duration(lease_duration)
+
+    @property
+    def lease_duration(self) -> timedelta:
+        return self._lease
 
     # ------------------------------------------------------------------ plumbing
 
@@ -272,6 +303,17 @@ class ScanTaskService:
                 task.status.value, task.status.value, "Task is not claimed by this agent"
             )
 
+    def _require_live_lease(self, task: ScanTask, target: TaskStatus) -> None:
+        """Refuse holder actions on a claimed/running task whose lease has expired."""
+        if (
+            task.status in _OWNED_STATES
+            and task.lease_expires_at is not None
+            and task.lease_expires_at <= self._now()
+        ):
+            raise TaskLeaseExpiredError(
+                task.status.value, target.value, "The task lease has expired; release the task"
+            )
+
     def _apply(
         self,
         session: Session,
@@ -286,27 +328,37 @@ class ScanTaskService:
             return _view(task, changed=False)
         now = self._now()
         before = task.status
+        lease_extra: dict[str, Any] = {}
         if event is TaskEvent.CLAIM:
             task.claimed_at = max(now, task.created_at)
             task.next_retry_at = None
+            task.lease_expires_at = task.claimed_at + self._lease
         elif event is TaskEvent.START:
             task.started_at = max(now, task.claimed_at or task.created_at)
             task.attempt_count += 1
+            # Renew, never shorten, the lease when work begins.
+            renewed = task.started_at + self._lease
+            if task.lease_expires_at is None or renewed > task.lease_expires_at:
+                task.lease_expires_at = renewed
         elif event in (TaskEvent.COMPLETE, TaskEvent.FAIL, TaskEvent.CANCEL):
             floor = task.started_at or task.claimed_at or task.created_at
             task.completed_at = max(now, floor)
+            task.lease_expires_at = None
         elif event in (TaskEvent.RELEASE, TaskEvent.RETRY):
             task.assigned_agent_id = None
             task.claimed_at = None
             task.started_at = None
             task.completed_at = None
+            task.lease_expires_at = None
+        if event in (TaskEvent.CLAIM, TaskEvent.START) and task.lease_expires_at is not None:
+            lease_extra["lease_expires_at"] = task.lease_expires_at.isoformat()
         task.status = transition.target
         self._audit(
             session,
             task,
             TASK_AUDIT_ACTIONS[event],
             actor,
-            {"from_status": before.value, **(extra or {})},
+            {"from_status": before.value, **lease_extra, **(extra or {})},
         )
         session.flush()
         session.refresh(task)  # server-side updated_at
@@ -517,41 +569,53 @@ class ScanTaskService:
             raise InvalidTaskConfigurationError("retry_at must be a timezone-aware datetime")
         with self._transaction() as session:
             task = self._locked_task(session, task_id, tenant_id)
-            if task.status is not TaskStatus.FAILED:
-                raise TaskRetryNotAllowedError(
-                    task.status.value,
-                    TaskStatus.PENDING.value,
-                    f"Only failed tasks can be retried (task is {task.status.value})",
-                )
-            if task.attempt_count >= task.max_attempts:
-                raise TaskRetryLimitReachedError(
-                    task.status.value,
-                    TaskStatus.PENDING.value,
-                    f"Task has used all {task.max_attempts} attempts",
-                )
-            scan = self._scan(session, task.scan_id, tenant_id)
-            if scan.status not in repo.OPEN_SCAN_STATES:
-                raise TaskRetryNotAllowedError(
-                    task.status.value,
-                    TaskStatus.PENDING.value,
-                    f"Cannot retry a task of a {scan.status.value} scan",
-                )
-            now = self._now()
-            if retry_at is not None and retry_at > now + MAX_RETRY_DELAY:
-                raise InvalidTaskConfigurationError("retry_at must be at most 30 days ahead")
-            task.next_retry_at = retry_at.astimezone(UTC) if retry_at else None
-            return self._apply(
-                session,
-                task,
-                TaskEvent.RETRY,
-                actor,
-                {
-                    "next_retry_at": task.next_retry_at.isoformat() if task.next_retry_at else None,
-                    "failure_category": task.failure_category.value
-                    if task.failure_category
-                    else None,
-                },
+            return self._retry_in(session, task, tenant_id, actor, retry_at)
+
+    def _retry_in(
+        self,
+        session: Session,
+        task: ScanTask,
+        tenant_id: uuid.UUID,
+        actor: str,
+        retry_at: datetime | None,
+        audit_extra: Mapping[str, Any] | None = None,
+    ) -> TaskView:
+        """:meth:`retry_task` on an already locked task (no commit). Lease recovery
+        reuses it, so recovery obeys exactly the same retry limits."""
+        if task.status is not TaskStatus.FAILED:
+            raise TaskRetryNotAllowedError(
+                task.status.value,
+                TaskStatus.PENDING.value,
+                f"Only failed tasks can be retried (task is {task.status.value})",
             )
+        if task.attempt_count >= task.max_attempts:
+            raise TaskRetryLimitReachedError(
+                task.status.value,
+                TaskStatus.PENDING.value,
+                f"Task has used all {task.max_attempts} attempts",
+            )
+        scan = self._scan(session, task.scan_id, tenant_id)
+        if scan.status not in repo.OPEN_SCAN_STATES:
+            raise TaskRetryNotAllowedError(
+                task.status.value,
+                TaskStatus.PENDING.value,
+                f"Cannot retry a task of a {scan.status.value} scan",
+            )
+        now = self._now()
+        if retry_at is not None and retry_at > now + MAX_RETRY_DELAY:
+            raise InvalidTaskConfigurationError("retry_at must be at most 30 days ahead")
+        task.next_retry_at = retry_at.astimezone(UTC) if retry_at else None
+        return self._apply(
+            session,
+            task,
+            TaskEvent.RETRY,
+            actor,
+            {
+                "next_retry_at": task.next_retry_at.isoformat() if task.next_retry_at else None,
+                "failure_category": task.failure_category.value if task.failure_category else None,
+                **(audit_extra or {}),
+            },
+        )
 
     # ------------------------------------------------------------------ agent operations
     #
@@ -584,6 +648,7 @@ class ScanTaskService:
                 raise TaskAlreadyClaimedError(
                     task.status.value, TaskStatus.CLAIMED.value, "Task is held by another agent"
                 )
+            self._require_live_lease(task, TaskStatus.CLAIMED)
             if task.status is TaskStatus.CLAIMED:
                 return _view(task, changed=False)
         if task.status is TaskStatus.PENDING:
@@ -664,6 +729,7 @@ class ScanTaskService:
     ) -> TaskView:
         task = self._locked_task(session, task_id, tenant_id)
         self._require_owner(task, agent_id)
+        self._require_live_lease(task, TaskStatus.RUNNING)
         if task.status is TaskStatus.CLAIMED:
             scan = self._scan(session, task.scan_id, tenant_id)
             if scan.status is not ScanStatus.RUNNING:
@@ -700,6 +766,7 @@ class ScanTaskService:
     ) -> TaskView:
         task = self._locked_task(session, task_id, tenant_id)
         self._require_owner(task, agent_id)
+        self._require_live_lease(task, TaskStatus.COMPLETED)
         if task.status is TaskStatus.RUNNING:
             self._require_running_scan(session, task, tenant_id, TaskStatus.COMPLETED)
         return self._apply(
@@ -750,6 +817,7 @@ class ScanTaskService:
     ) -> TaskView:
         task = self._locked_task(session, task_id, tenant_id)
         self._require_owner(task, agent_id)
+        self._require_live_lease(task, TaskStatus.FAILED)
         if task.status is TaskStatus.RUNNING:
             self._require_running_scan(session, task, tenant_id, TaskStatus.FAILED)
             task.failure_category = failure
@@ -784,6 +852,66 @@ class ScanTaskService:
         return self._apply(
             session, task, TaskEvent.RELEASE, f"agent:{agent_id}", {"agent_id": agent_id}
         )
+
+    def extend_lease(
+        self,
+        task_id: uuid.UUID,
+        *,
+        tenant_id: uuid.UUID,
+        agent_id: str,
+        duration: timedelta | int | None = None,
+    ) -> TaskView:
+        """Extend the holder's lease on a claimed or running task to ``now + duration``
+        (default: the service lease). The lease only ever moves forward.
+
+        Raises:
+            TaskNotOwnedError: another agent (or nobody) holds the task.
+            TaskLeaseExpiredError: the lease already expired (release the task instead).
+            InvalidTaskTransitionError: the task is not claimed or running.
+        """
+        task_id = _require_uuid("task_id", task_id)
+        tenant_id = _require_uuid("tenant_id", tenant_id)
+        agent_id = _require_agent_id(agent_id)
+        length = self._lease if duration is None else check_lease_duration(duration)
+        with self._transaction() as session:
+            return self._extend_lease_in(session, task_id, tenant_id, agent_id, length)
+
+    def _extend_lease_in(
+        self,
+        session: Session,
+        task_id: uuid.UUID,
+        tenant_id: uuid.UUID,
+        agent_id: str,
+        duration: timedelta,
+    ) -> TaskView:
+        task = self._locked_task(session, task_id, tenant_id)
+        self._require_owner(task, agent_id)
+        if task.status not in _OWNED_STATES:
+            raise InvalidTaskTransitionError(
+                task.status.value,
+                task.status.value,
+                f"Only claimed or running tasks have a lease (task is {task.status.value})",
+            )
+        self._require_live_lease(task, task.status)
+        previous = task.lease_expires_at
+        target = self._now() + duration
+        if previous is not None and target <= previous:
+            return _view(task, changed=False)
+        task.lease_expires_at = target
+        self._audit(
+            session,
+            task,
+            TASK_AUDIT_ACTIONS["extend"],
+            f"agent:{agent_id}",
+            {
+                "agent_id": agent_id,
+                "lease_expires_at": target.isoformat(),
+                "lease_seconds": int(duration.total_seconds()),
+            },
+        )
+        session.flush()
+        session.refresh(task)
+        return _view(task)
 
     # ------------------------------------------------------------------ queries
 

@@ -467,6 +467,7 @@ def test_audit_events_are_safe(
         "scan_id", "task_type", "status", "attempt_count", "max_attempts", "from_status",
         "agent_id", "attempt", "failure_category", "failure_code", "retry_eligible",
         "next_retry_at", "priority", "parameter_keys", "previous_agent_id",
+        "lease_expires_at",  # Day 14: claim/start record the lease end (a timestamp)
     }  # fmt: skip
     for e in events:
         assert e.tenant_id == tid and e.resource_type == "scan_task"
@@ -661,6 +662,7 @@ def test_migration_upgrade_and_downgrade(migration_db: URL) -> None:
         assert indexes == {
             "ix_scan_tasks_tenant_id_scan_id", "ix_scan_tasks_status_priority",
             "ix_scan_tasks_assigned_agent_id", "ix_scan_tasks_next_retry_at",
+            "ix_scan_tasks_open_lease_expires_at",  # Day 14 (partial: claimed/running)
         }  # fmt: skip
         with eng.connect() as c:
             diff = __import__(

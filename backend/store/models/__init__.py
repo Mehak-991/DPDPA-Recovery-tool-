@@ -5,6 +5,8 @@ from backend.store.models.audit_log import AuditLog, AuditLogImmutableError
 from backend.store.models.data_asset import DataAsset
 from backend.store.models.data_source import DataSource
 from backend.store.models.enums import (
+    AgentHealth,
+    AgentHealthReason,
     AgentOperationalStatus,
     AgentRegistrationStatus,
     AgentRevocationReason,
@@ -24,6 +26,8 @@ from backend.store.models.tenant import Tenant
 
 __all__ = [
     "Agent",
+    "AgentHealth",
+    "AgentHealthReason",
     "AgentOperationalStatus",
     "AgentRegistrationStatus",
     "AgentRevocationReason",

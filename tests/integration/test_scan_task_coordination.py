@@ -416,14 +416,18 @@ def test_concurrent_cancels_and_agent_activity_leave_no_open_task(
 
 DAY9_SCAN_TASKS_REVISION = "6d821c26bb0a"
 DAY12_AGENTS_REVISION = "82cfbcd04bad"
+DAY14_LEASES_REVISION = "9b6be5e34db2"
 
 
 def test_no_new_migration_and_schema_matches() -> None:
     """Day 10 added no migration: the revision after the Day 9 scan_tasks revision is the
-    Day 12 agents revision, with nothing in between (the model/schema comparison itself
-    is in test_scan_tasks_lifecycle)."""
+    Day 12 agents revision, with nothing in between. Day 14 (task leases and agent
+    health) follows Day 12 directly and is the single head (the model/schema comparison
+    itself is in test_scan_tasks_lifecycle)."""
     script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
-    assert script.get_heads() == [DAY12_AGENTS_REVISION]
+    assert script.get_heads() == [DAY14_LEASES_REVISION]
+    day14 = script.get_revision(DAY14_LEASES_REVISION)
+    assert day14 is not None and day14.down_revision == DAY12_AGENTS_REVISION
     day12 = script.get_revision(DAY12_AGENTS_REVISION)
     assert day12 is not None and day12.down_revision == DAY9_SCAN_TASKS_REVISION
 

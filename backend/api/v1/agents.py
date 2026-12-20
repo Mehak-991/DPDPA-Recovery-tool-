@@ -2,8 +2,12 @@
 
 These endpoints manage the agent registry on behalf of OIDC-authenticated users of the
 tenant in the token. They are **not** used by agents: agent authentication is
-certificate-based (see ``backend.agent_registry.authentication``), and no agent-facing
-endpoint exists yet.
+certificate-based (see ``backend.agent_registry.authentication``) and agents use the
+separate ``/api/v1/agent`` channel.
+
+Each agent response carries ``health`` and ``health_reason``, computed live from the
+server-recorded ``last_seen_at`` (Day 14). Health is an observation, separate from the
+operator-controlled registration and operational status.
 
 Scopes:
 
@@ -16,12 +20,14 @@ the registrant.
 """
 
 import uuid
+from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Query, Response, status
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session, sessionmaker
 
+from backend.agent_gateway.health import HealthThresholds, evaluate_health
 from backend.agent_registry.certificates import MAX_PEM_BYTES
 from backend.agent_registry.service import AgentRegistryService, AgentView
 from backend.api.auth import (
@@ -33,10 +39,13 @@ from backend.api.auth import (
 )
 from backend.api.errors import ErrorResponse
 from backend.api.v1.schemas import PageInfo
+from backend.common.config import get_settings
 from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, MAX_OFFSET, MAX_PAGE_SIZE
 from backend.store.database import get_session_factory
 from backend.store.models.agent import DESCRIPTION_MAX_LENGTH, NAME_MAX_LENGTH
 from backend.store.models.enums import (
+    AgentHealth,
+    AgentHealthReason,
     AgentOperationalStatus,
     AgentRegistrationStatus,
     AgentRevocationReason,
@@ -90,6 +99,15 @@ class RevokeAgentRequest(BaseModel):
     reason: AgentRevocationReason
 
 
+def _health_thresholds() -> HealthThresholds:
+    settings = get_settings()
+    return HealthThresholds.from_seconds(
+        settings.agent_heartbeat_interval_seconds,
+        settings.agent_inactive_after_seconds,
+        settings.agent_unreachable_after_seconds,
+    )
+
+
 class AgentResponse(BaseModel):
     """Safe agent metadata: identifiers, statuses, public certificate facts, times."""
 
@@ -112,7 +130,9 @@ class AgentResponse(BaseModel):
                     "deactivated_at": None,
                     "revoked_at": None,
                     "revocation_reason": None,
-                    "last_seen_at": None,
+                    "last_seen_at": "2026-12-17T09:07:00Z",
+                    "health": "active",
+                    "health_reason": "heartbeat_ok",
                     "created_at": "2026-12-17T09:00:00Z",
                     "updated_at": "2026-12-17T09:06:00Z",
                 }
@@ -136,11 +156,28 @@ class AgentResponse(BaseModel):
     revoked_at: AwareDatetime | None
     revocation_reason: AgentRevocationReason | None
     last_seen_at: AwareDatetime | None
+    health: AgentHealth = Field(
+        description="Operational health computed now from server-side last_seen_at."
+    )
+    health_reason: AgentHealthReason
     created_at: AwareDatetime
     updated_at: AwareDatetime
 
     @classmethod
-    def from_view(cls, view: AgentView) -> "AgentResponse":
+    def from_view(
+        cls,
+        view: AgentView,
+        *,
+        now: datetime | None = None,
+        thresholds: HealthThresholds | None = None,
+    ) -> "AgentResponse":
+        assessment = evaluate_health(
+            view.registration_status,
+            view.operational_status,
+            view.last_seen_at,
+            now or datetime.now(UTC),
+            thresholds or _health_thresholds(),
+        )
         return cls(
             id=view.agent_id,
             name=view.name,
@@ -158,6 +195,8 @@ class AgentResponse(BaseModel):
             revoked_at=view.revoked_at,
             revocation_reason=view.revocation_reason,
             last_seen_at=view.last_seen_at,
+            health=assessment.health,
+            health_reason=assessment.reason,
             created_at=view.created_at,
             updated_at=view.updated_at,
         )

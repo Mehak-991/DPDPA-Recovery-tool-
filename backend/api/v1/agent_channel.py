@@ -27,7 +27,9 @@ from backend.agent_registry.authentication import AgentPrincipal
 from backend.api.agent_auth import get_agent_principal
 from backend.api.errors import ErrorResponse
 from backend.api.v1.schemas import PageInfo
+from backend.common.config import get_settings
 from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, MAX_OFFSET, MAX_PAGE_SIZE
+from backend.orchestrator.task_service import MAX_LEASE, MIN_LEASE
 from backend.store.database import get_session_factory
 from backend.store.models.enums import (
     AgentOperationalStatus,
@@ -55,6 +57,21 @@ class ClaimNextRequest(BaseModel):
 
     task_types: list[TaskType] | None = Field(default=None, min_length=1, max_length=5)
     scan_id: uuid.UUID | None = None
+
+
+class ExtendLeaseRequest(BaseModel):
+    """Optional lease length. Without it the configured default lease is used."""
+
+    model_config = ConfigDict(
+        extra="forbid", frozen=True, json_schema_extra={"examples": [{"duration_seconds": 600}]}
+    )
+
+    duration_seconds: int | None = Field(
+        default=None,
+        ge=int(MIN_LEASE.total_seconds()),
+        le=int(MAX_LEASE.total_seconds()),
+        description="New lease length from now, in seconds.",
+    )
 
 
 class TaskStatusUpdateRequest(BaseModel):
@@ -127,7 +144,7 @@ class CheckInResponse(BaseModel):
             cert_not_after=view.cert_not_after,
             last_seen_at=view.last_seen_at,
             server_time=view.server_time,
-            heartbeat_interval_seconds=HEARTBEAT_INTERVAL_SECONDS,
+            heartbeat_interval_seconds=view.heartbeat_interval_seconds,
         )
 
 
@@ -164,6 +181,7 @@ class AgentTaskResponse(BaseModel):
                     "started_at": None,
                     "completed_at": None,
                     "next_retry_at": None,
+                    "lease_expires_at": "2026-12-20T09:35:00Z",
                     "failure_category": None,
                     "failure_code": None,
                     "parameter_keys": ["asset_refs", "max_rows"],
@@ -191,6 +209,9 @@ class AgentTaskResponse(BaseModel):
     started_at: AwareDatetime | None
     completed_at: AwareDatetime | None
     next_retry_at: AwareDatetime | None
+    lease_expires_at: AwareDatetime | None = Field(
+        description="End of the holder's lease (claimed or running tasks only)."
+    )
     failure_category: FailureCategory | None
     failure_code: str | None
     parameter_keys: list[str]
@@ -220,6 +241,7 @@ class AgentTaskResponse(BaseModel):
             started_at=task.started_at,
             completed_at=task.completed_at,
             next_retry_at=task.next_retry_at,
+            lease_expires_at=task.lease_expires_at,
             failure_category=task.failure_category,
             failure_code=task.failure_code,
             parameter_keys=sorted(task.parameters),
@@ -254,7 +276,7 @@ class ClaimNextResponse(BaseModel):
 def get_agent_gateway(
     session_factory: Annotated[sessionmaker[Session], Depends(get_session_factory)],
 ) -> AgentGatewayService:
-    return AgentGatewayService(session_factory)
+    return AgentGatewayService.from_settings(session_factory, get_settings())
 
 
 Agent = Annotated[AgentPrincipal, Depends(get_agent_principal)]
@@ -268,7 +290,8 @@ def _errors(*codes: int) -> dict[int | str, dict[str, Any]]:
         401: "Agent authentication failed (untrusted peer, missing or unverified "
         "certificate, unknown, inactive or revoked agent). Always the same answer.",
         404: "Not found, or not visible to this agent.",
-        409: "The task transition is not allowed (state, ownership, scan status, attempts).",
+        409: "The task transition is not allowed (state, ownership, scan status, attempts, "
+        "or `task_lease_expired`).",
         422: "Request validation failed.",
         503: "Temporarily unavailable, or agent authentication not configured.",
     }
@@ -381,8 +404,8 @@ def get_task(task_id: TaskId, agent: Agent, gateway: Gateway) -> AgentTaskRespon
     summary="Claim (acknowledge) a task",
     description=(
         "`pending → claimed` for a task reserved for this agent or available in its "
-        "tenant. The scan must be open. Repeating it is a no-op. Claimed by another "
-        "agent: `409 task_already_claimed`."
+        "tenant. The scan must be open. Grants a lease (`lease_expires_at`). Repeating it "
+        "is a no-op. Claimed by another agent: `409 task_already_claimed`."
     ),
     responses=_errors(401, 404, 409, 422, 503),
 )
@@ -396,7 +419,8 @@ def claim_task(task_id: TaskId, agent: Agent, gateway: Gateway) -> AgentTaskActi
     summary="Confirm the start of a task",
     description=(
         "`claimed → running` for a task this agent holds. The scan must be running; "
-        "consumes one attempt (`409 task_retry_limit_reached` when none are left)."
+        "consumes one attempt (`409 task_retry_limit_reached` when none are left) and "
+        "renews the lease. After the lease expired: `409 task_lease_expired`."
     ),
     responses=_errors(401, 404, 409, 422, 503),
 )
@@ -408,11 +432,39 @@ def start_task(task_id: TaskId, agent: Agent, gateway: Gateway) -> AgentTaskActi
     "/tasks/{task_id}/release",
     response_model=AgentTaskActionResponse,
     summary="Release a claimed task",
-    description="`claimed → pending`: give the task back without using an attempt.",
+    description=(
+        "`claimed → pending`: give the task back without using an attempt. Still allowed "
+        "after the lease expired."
+    ),
     responses=_errors(401, 404, 409, 422, 503),
 )
 def release_task(task_id: TaskId, agent: Agent, gateway: Gateway) -> AgentTaskActionResponse:
     return AgentTaskActionResponse.from_view(gateway.release(agent, task_id))
+
+
+@router.post(
+    "/tasks/{task_id}/lease",
+    response_model=AgentTaskActionResponse,
+    summary="Extend a task lease",
+    description=(
+        "Extend this agent's lease on a claimed or running task to now + "
+        "`duration_seconds` (default: the configured lease; 60-3600). The lease never "
+        "moves backwards (`changed: false` if it would). Only the holder may extend, and "
+        "only before the lease expires (`409 task_lease_expired`). Audited as "
+        "`task.lease_extended`. Heartbeats do not extend leases."
+    ),
+    responses=_errors(401, 404, 409, 422, 503),
+)
+def extend_lease(
+    task_id: TaskId,
+    agent: Agent,
+    gateway: Gateway,
+    body: Annotated[ExtendLeaseRequest | None, Body()] = None,
+) -> AgentTaskActionResponse:
+    duration = body.duration_seconds if body else None
+    return AgentTaskActionResponse.from_view(
+        gateway.extend_lease(agent, task_id, duration=duration)
+    )
 
 
 @router.post(
@@ -423,7 +475,7 @@ def release_task(task_id: TaskId, agent: Agent, gateway: Gateway) -> AgentTaskAc
         "`running → completed` or `running → failed` for a task this agent runs. The "
         "scan must still be running. A failure carries a predefined `failure_category` "
         "and an optional short `failure_code`; free text is rejected. Repeating the same "
-        "report is a no-op."
+        "report is a no-op. After the lease expired: `409 task_lease_expired`."
     ),
     responses=_errors(400, 401, 404, 409, 422, 503),
 )

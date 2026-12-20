@@ -6,6 +6,7 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.store.base import Base, TimestampMixin, UUIDPrimaryKeyMixin
 from backend.store.models.enums import (
+    AgentHealth,
     AgentOperationalStatus,
     AgentRegistrationStatus,
     AgentRevocationReason,
@@ -101,6 +102,16 @@ class Agent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         str_enum(AgentRevocationReason, "agent_revocation_reason")
     )
     last_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Day 14: last *evaluated* health, written only when it changes (so each change can
+    # be audited). Live health is always computed from last_seen_at; see
+    # backend.agent_gateway.health.
+    health_status: Mapped[AgentHealth] = mapped_column(
+        str_enum(AgentHealth, "agent_health"),
+        nullable=False,
+        default=AgentHealth.UNREACHABLE,
+        server_default=AgentHealth.UNREACHABLE.value,
+    )
+    health_changed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     def __repr__(self) -> str:
         return (

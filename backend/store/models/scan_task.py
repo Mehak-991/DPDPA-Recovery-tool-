@@ -2,7 +2,16 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, SmallInteger, String
+from sqlalchemy import (
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    SmallInteger,
+    String,
+    text,
+)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -39,6 +48,12 @@ class ScanTask(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         Index("ix_scan_tasks_status_priority", "status", "priority"),
         Index("ix_scan_tasks_assigned_agent_id", "assigned_agent_id"),
         Index("ix_scan_tasks_next_retry_at", "next_retry_at"),
+        # Day 14: the recovery sweep looks for expired leases of claimed/running tasks.
+        Index(
+            "ix_scan_tasks_open_lease_expires_at",
+            "lease_expires_at",
+            postgresql_where=text("status IN ('claimed', 'running')"),
+        ),
         CheckConstraint(
             f"priority >= {MIN_PRIORITY} AND priority <= {MAX_PRIORITY}", name="priority_range"
         ),
@@ -82,6 +97,15 @@ class ScanTask(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         CheckConstraint(
             "status <> 'failed' OR failure_category IS NOT NULL", name="failed_has_category"
         ),
+        # Day 14: a lease exists exactly while an agent owns the task.
+        CheckConstraint(
+            "(status IN ('claimed', 'running')) = (lease_expires_at IS NOT NULL)",
+            name="lease_matches_ownership",
+        ),
+        CheckConstraint(
+            "lease_expires_at IS NULL OR lease_expires_at > claimed_at",
+            name="lease_after_claim",
+        ),
         CheckConstraint(
             "started_at IS NULL OR claimed_at IS NULL OR started_at >= claimed_at",
             name="started_after_claimed",
@@ -119,6 +143,8 @@ class ScanTask(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     next_retry_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    """End of the owning agent's lease (Day 14). Set while claimed or running only."""
     failure_category: Mapped[FailureCategory | None] = mapped_column(
         str_enum(FailureCategory, "task_failure_category")
     )

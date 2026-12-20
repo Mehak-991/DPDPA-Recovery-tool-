@@ -90,10 +90,21 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   operator scan start, and assignment limited to registered agents; no migration
   ([agents.md](agents.md)). Still pending:
   * mTLS infrastructure;
-  * lease timeouts and automatic release of tasks held by lost, deactivated or revoked
-    agents;
-  * liveness evaluation;
   * agent-to-data-source binding;
   * result ingestion and scanner execution.
+* **Agent health and task leases (Day 14, done).**
+  * Server-side health (`active` / `inactive` / `unreachable`) from `last_seen_at`, with
+    configurable thresholds, stored and audited only on change.
+  * Task leases on claim and start, extendable by the holder
+    (`POST /api/v1/agent/tasks/{id}/lease`).
+  * Lease recovery of expired or orphaned tasks (revoked, deactivated or missing agents)
+    through the existing state machine and retry limits, safe under concurrency.
+  * A schedulable maintenance pass (`python -m backend.agent_gateway.maintenance --once`);
+    migration `9b6be5e34db2` ([agents.md](agents.md#agent-health-day-14)).
+
+  Still pending:
+  * a deployed scheduler for the maintenance pass;
+  * clearing pending reservations of revoked agents;
+  * health dashboards and alerting.
 * **End to end.** Driving connectors through the registry from dispatched scans,
   agent-to-Core transport with authentication, and console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).

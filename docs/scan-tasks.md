@@ -23,12 +23,14 @@ Code: `backend/store/models/scan_task.py`, migration `6d821c26bb0a`, and in
 | `assigned_agent_id` | `^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$`; reservation or claim holder |
 | `attempt_count` / `max_attempts` | 0 ≤ attempts ≤ max; max 1–10 (default 3) |
 | `claimed_at`, `started_at`, `completed_at`, `next_retry_at` | timezone-aware |
+| `lease_expires_at` | timezone-aware; set exactly while `claimed`/`running` (Day 14, see below) |
 | `failure_category` | enumerated `FailureCategory` (same values as scans and the connector error categories) |
 | `failure_code` | optional short code `^[A-Za-z0-9_.:-]{1,64}$` (for example `1045`, `libpq:authentication_failed`) |
 | `parameters` | JSONB object; allow-listed keys only (below) |
 
-**Indexes:** `(tenant_id, scan_id)`, `(status, priority)`, `assigned_agent_id` and
-`next_retry_at`.
+**Indexes:** `(tenant_id, scan_id)`, `(status, priority)`, `assigned_agent_id`,
+`next_retry_at`, and (Day 14) a partial index on `lease_expires_at` for claimed/running
+tasks, used by lease recovery.
 
 **CHECK constraints** enforce the bounds and formats, and keep each status consistent
 with its data:
@@ -37,7 +39,9 @@ with its data:
 * `running` also has `started_at` and at least one attempt;
 * terminal states have `completed_at`;
 * `failed` has a `failure_category`;
-* the timestamps are ordered.
+* the timestamps are ordered;
+* (Day 14) a lease exists exactly while the task is `claimed` or `running`, and ends
+  after `claimed_at`.
 
 These hold even for code that bypasses the service (tested).
 
@@ -46,6 +50,12 @@ on database row locks; no existing table fits. Migration `6d821c26bb0a` only cre
 `scan_tasks` and its indexes, and its downgrade only drops them. Tests run upgrade,
 downgrade, and upgrade again on a throwaway database, and compare the models with the
 migrated schema (no differences).
+
+**Day 14 migration** `9b6be5e34db2` adds `lease_expires_at`, its CHECKs and partial
+index, and the agents' stored health columns. Existing claimed/running rows are
+backfilled with a fresh 300-second lease before the CHECK is added. The downgrade drops
+only these additions, and no earlier revision was changed. Upgrade, downgrade and
+upgrade again are tested on a throwaway database, including the backfill.
 
 `FailureCategory` moved, unchanged, from `backend/orchestrator/service.py` to
 `backend/store/models/enums.py`, because the CHECK constraint needs it in the store
@@ -106,6 +116,16 @@ messages).
 | `release_task(..., agent_id)` | holder | `claimed → pending`; clears agent and reservation; consumes no attempt |
 | `cancel_task`, `cancel_open_tasks(scan_id)` | operator | pending/claimed/running → `cancelled` |
 | `retry_task(..., actor, retry_at=None)` | operator | `failed` only, attempts left, scan open. `retry_at` is timezone-aware and at most 30 days ahead (`None` = immediately). Keeps the last failure category and code |
+| `extend_lease(..., agent_id, duration=None)` | holder | Day 14: claimed or running, lease not yet expired; new end = now + duration (60-3600 s, default = service lease), forward only |
+
+**Leases (Day 14).** `ScanTaskService(lease_duration=…)` (default 300 s, bounds 60-3600 s;
+the API uses `TASK_LEASE_SECONDS`). Claim sets `lease_expires_at = claimed_at + lease`
+and start renews it. It is cleared by release, retry, complete, fail and cancel. Once
+the lease has expired, `start`, `complete`, `fail`, `extend_lease` and a repeat claim by
+the holder raise `TaskLeaseExpiredError` (`task_lease_expired`, HTTP 409). Only
+`release` still works. Lease recovery
+([agents.md](agents.md#lease-recovery-day-14)) then returns the task to the pool
+through the same state machine and retry rules.
 
 **Agents** are identified by an id supplied by the (future) authenticated service
 layer. It is validated as 1–128 characters of `[A-Za-z0-9_.:-]`. Agent operations are
@@ -125,6 +145,9 @@ audited with actor `agent:<id>`. Only the holder can start, complete, fail or re
 * **Lock order** is always task then scan, and scan operations lock only the scan, so
   they can't deadlock.
 * **Lock timeout:** PostgreSQL `lock_timeout` (5 s) bounds waits.
+* **Lease recovery (Day 14)** locks the task `FOR UPDATE SKIP LOCKED`, then reads the
+  holder's agent row `FOR SHARE SKIP LOCKED`, then the scan `FOR SHARE`. It never waits
+  on an agent row, so it cannot deadlock with the agent gateway (agent, task, scan).
 * **No in-memory locks** are used for correctness.
 
 ## Retry and failure
@@ -138,11 +161,18 @@ audited with actor `agent:<id>`. Only the holder can start, complete, fail or re
   category, code, attempt count and `retry_eligible`.
 * **Retry times:** `retry_at` delays claiming until that time. There is no automatic
   retry worker today.
+* **Recovery (Day 14)** uses the same retry rule (`_retry_in`): a running task whose
+  lease expired, or whose agent was revoked, deactivated or removed, is failed
+  (`timeout` or `agent_error`, with the reason as `failure_code`) and retried only while
+  attempts remain. Otherwise it stays `failed` (`task.recovery_exhausted`). Attempt
+  counts are never reset.
 
 ## Audit events
 
 `task.created`, `task.assigned`, `task.claimed`, `task.started`, `task.completed`,
-`task.failed`, `task.cancelled`, `task.released` and `task.retry_scheduled`.
+`task.failed`, `task.cancelled`, `task.released` and `task.retry_scheduled`. Day 14
+adds `task.lease_extended`, `task.recovered` and `task.recovery_exhausted`, and the
+lease end (`lease_expires_at`) on `task.claimed` and `task.started`.
 
 Each event (`resource_type="scan_task"`, `resource_id=<task id>`) is written in the same
 transaction as the change. Metadata contains only:
@@ -150,6 +180,7 @@ transaction as the change. Metadata contains only:
 * attempt counts;
 * agent id;
 * failure category / code, `retry_eligible`, `next_retry_at`;
+* lease end and length, recovery reason and outcome, previous agent id (Day 14);
 * priority and **parameter keys** (not values).
 
 The existing append-only audit protection is unchanged.
@@ -168,10 +199,10 @@ The existing append-only audit protection is unchanged.
 
 ## Known limitations
 
-* **No HTTP or agent API yet:** agent authentication and the pull endpoint are future
-  work.
-* **No execution, no automatic retries, no heartbeat or lease timeout:** a task whose
-  agent disappears stays `claimed` / `running` until it is released or cancelled.
+* **Agent API:** delivered on Day 13 ([agents.md](agents.md)).
+* **No execution and no automatic retry worker.** Since Day 14, leases bound how long a
+  vanished agent can hold a task. Recovery runs only when the maintenance pass is
+  scheduled (`python -m backend.agent_gateway.maintenance --once`).
 * **Scan and task lifecycles are linked through `ScanTaskCoordinator` (Day 10,
   [scan-task-coordination.md](scan-task-coordination.md)).** It creates initial tasks and
   cascades cancellation atomically. Completing a scan still doesn't check its tasks, and

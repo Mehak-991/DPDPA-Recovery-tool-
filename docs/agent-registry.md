@@ -33,6 +33,7 @@ Code: `backend/agent_registry/` (`certificates.py`, `state_machine.py`, `service
 | `cert_serial`, `cert_not_before`, `cert_not_after` | Public certificate facts |
 | `registered_by`/`registered_at`, `approved_by`/`approved_at` | Human actors (`user:<sub>`) |
 | `activated_at`, `deactivated_at`, `revoked_at`, `revocation_reason`, `last_seen_at` | Lifecycle timestamps. The reason is one of `key_compromise`, `decommissioned`, `superseded`, `administrative` |
+| `health_status`, `health_changed_at` | Day 14: last evaluated operational health (`active` / `inactive` / `unreachable`, default `unreachable`) and when it last changed. An observation, not a lifecycle decision; see [agents.md](agents.md#agent-health-day-14) |
 | `created_at`, `updated_at` | Standard timestamps |
 
 **Database constraints:**

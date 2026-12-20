@@ -132,3 +132,12 @@ class TaskRetryLimitReachedError(TaskRetryNotAllowedError):
     """attempt_count has reached max_attempts."""
 
     code = "task_retry_limit_reached"
+
+
+class TaskLeaseExpiredError(InvalidTaskTransitionError):
+    """The holder's lease on the task has expired (Day 14).
+
+    Until lease recovery runs, the holder may only release the task; start, complete,
+    fail, extend and repeat claims are refused. Expiry never implies completion."""
+
+    code = "task_lease_expired"

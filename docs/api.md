@@ -11,6 +11,10 @@ Day 12 adds the **agent administration** endpoints (`/api/v1/agents`, see
 [Agents](#agents) and [agent-registry.md](agent-registry.md)). They are for human
 operators and use the same OIDC/JWT authentication.
 
+Day 14 adds `POST /api/v1/agent/tasks/{task_id}/lease` (lease extension), the
+`lease_expires_at` field on task responses, live `health`/`health_reason` on agent
+responses, and the `409 task_lease_expired` error ([agents.md](agents.md#task-leases-day-14)).
+
 Day 13 adds the **agent communication** endpoints under `/api/v1/agent` (check-in,
 heartbeat, task retrieval, claiming, start, release and status reports), called by
 Scanner Agents with mutual-TLS client certificates, not bearer tokens. They are

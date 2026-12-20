@@ -188,6 +188,7 @@ class TaskResponse(BaseModel):
                     "started_at": None,
                     "completed_at": None,
                     "next_retry_at": None,
+                    "lease_expires_at": None,
                     "failure_category": None,
                     "failure_code": None,
                     "parameter_keys": [],
@@ -211,6 +212,9 @@ class TaskResponse(BaseModel):
     started_at: AwareDatetime | None
     completed_at: AwareDatetime | None
     next_retry_at: AwareDatetime | None
+    lease_expires_at: AwareDatetime | None = Field(
+        description="End of the holding agent's lease (claimed or running tasks only)."
+    )
     failure_category: FailureCategory | None
     failure_code: str | None = Field(description="Short normalised code, e.g. 1045.")
     parameter_keys: list[str] = Field(description="Names of the task's parameters only.")
@@ -233,6 +237,7 @@ class TaskResponse(BaseModel):
             started_at=view.started_at,
             completed_at=view.completed_at,
             next_retry_at=view.next_retry_at,
+            lease_expires_at=view.lease_expires_at,
             failure_category=view.failure_category,
             failure_code=view.failure_code,
             parameter_keys=sorted(view.parameters),

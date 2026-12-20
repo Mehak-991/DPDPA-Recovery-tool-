@@ -7,7 +7,7 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 13, Scanner Agent communication API. PostgreSQL/Redis services,
+> **Status:** Day 14, agent health monitoring and task lease management. PostgreSQL/Redis services,
 > schema and migrations exist. The Core manages scan lifecycles and persistent scan
 > tasks (claiming, retries, audit; no execution yet), creates and cancels a scan's tasks
 > atomically, and exposes them through an OIDC/JWT-authenticated, tenant-isolated REST
@@ -16,7 +16,10 @@ principal rights requests, retention, and breach response.
 > a mutual-TLS verification contract ([docs/agent-registry.md](docs/agent-registry.md)).
 > Registered agents check in, send heartbeats, and retrieve, claim, start and report
 > their tasks through `/api/v1/agent` behind a trusted-proxy mTLS boundary
-> ([docs/agents.md](docs/agents.md)).
+> ([docs/agents.md](docs/agents.md)). Claims carry extendable leases. A schedulable
+> maintenance pass evaluates agent health from server-side heartbeats and recovers tasks
+> whose lease expired or whose agent was revoked or deactivated, within the existing
+> retry limits.
 > The
 > Scanner Agent reads PostgreSQL, MySQL and Amazon S3 through one connector contract,
 > detects seven personal-data categories, validates checksums, masks values, scores

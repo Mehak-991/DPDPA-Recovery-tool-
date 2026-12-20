@@ -170,7 +170,7 @@ def test_model_has_no_sensitive_or_free_text_columns() -> None:
         "id", "tenant_id", "scan_id", "task_type", "status", "priority", "assigned_agent_id",
         "attempt_count", "max_attempts", "created_at", "updated_at", "claimed_at",
         "started_at", "completed_at", "next_retry_at", "failure_category", "failure_code",
-        "parameters",
+        "parameters", "lease_expires_at",
     }  # fmt: skip
     for forbidden in ("message", "error", "password", "secret", "token", "payload", "url", "dsn"):
         assert not any(forbidden in c for c in columns)

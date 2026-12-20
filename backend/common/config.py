@@ -4,7 +4,9 @@ No credentials are defined here: connection strings must come from the environme
 """
 
 from functools import lru_cache
+from typing import Self
 
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -58,6 +60,32 @@ class Settings(BaseSettings):
     """URL-encoded PEM of the verified client certificate (nginx $ssl_client_escaped_cert)."""
     agent_mtls_verify_header: str = "X-Client-Verify"
     """The proxy's verification result; must be exactly SUCCESS ($ssl_client_verify)."""
+
+    # Agent health and task leases (Day 14). Health is computed from the server-side
+    # ``last_seen_at``; client timestamps are never used. Bounds keep misconfiguration
+    # from producing leases that never expire or expire before an agent can act.
+    agent_heartbeat_interval_seconds: int = Field(default=30, ge=5, le=300)
+    """Interval agents are told to heartbeat at (returned by check-in)."""
+    agent_inactive_after_seconds: int = Field(default=90, ge=10, le=3600)
+    """Silence after which an agent is ``inactive`` (gets no new work; tasks recovered)."""
+    agent_unreachable_after_seconds: int = Field(default=600, ge=60, le=86400)
+    """Silence after which an agent is ``unreachable``."""
+    task_lease_seconds: int = Field(default=300, ge=60, le=3600)
+    """Default task lease granted on claim and start, and by an extension without a
+    requested duration."""
+
+    @model_validator(mode="after")
+    def _ordered_health_thresholds(self) -> Self:
+        if not (
+            self.agent_heartbeat_interval_seconds
+            < self.agent_inactive_after_seconds
+            < self.agent_unreachable_after_seconds
+        ):
+            raise ValueError(
+                "agent health thresholds must satisfy heartbeat interval < inactive after "
+                "< unreachable after"
+            )
+        return self
 
 
 @lru_cache

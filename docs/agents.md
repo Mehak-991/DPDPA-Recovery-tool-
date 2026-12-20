@@ -1,11 +1,16 @@
-# Scanner Agent communication (Day 13)
+# Scanner Agent communication (Day 13), health and task leases (Day 14)
 
 Registered Scanner Agents talk to the Central Discovery Core through a small HTTP API
 under `/api/v1/agent`. An agent can:
 * check in and send heartbeats;
 * list its tasks;
-* claim (acknowledge) a task, confirm its start, release it;
+* claim (acknowledge) a task, confirm its start, extend its lease, release it;
 * report completion or a safe failure.
+
+Since Day 14 the Core also evaluates each agent's **health** from its heartbeats, gives
+every claim a **lease**, and **recovers** tasks whose lease expired or whose agent can no
+longer work (see [Agent health](#agent-health-day-14), [Task leases](#task-leases-day-14)
+and [Lease recovery](#lease-recovery-day-14)).
 
 The registry, agent lifecycle and certificate identities are described in
 [agent-registry.md](agent-registry.md) (Day 12).
@@ -18,7 +23,10 @@ Code:
 * `backend/api/agent_auth.py`: the trusted-proxy mTLS boundary;
 * `backend/api/v1/agent_channel.py`: routes and schemas;
 * `backend/agent_gateway/service.py`: the gateway;
-* `backend/agent_gateway/assignment.py`: operator assignment.
+* `backend/agent_gateway/assignment.py`: operator assignment;
+* `backend/agent_gateway/health.py`: health rule and health pass (Day 14);
+* `backend/agent_gateway/recovery.py`: lease recovery (Day 14);
+* `backend/agent_gateway/maintenance.py`: the schedulable maintenance pass (Day 14).
 
 ## Architecture
 
@@ -140,6 +148,13 @@ AGENT_MTLS_VERIFY_HEADER=X-Client-Verify
 * **Monotonic.** `last_seen_at` never moves backwards.
 * **Concurrent heartbeats** are serialised by the agent row lock. The throttled audit
   check runs under the same lock, so it cannot be raced.
+* **Health.** Check-in and heartbeat also store the agent's health as `active`. Only an
+  actual change is written and audited (`agent.health_changed`), so steady heartbeats
+  add no health audit rows.
+* **Heartbeats do not extend task leases.** A lease is renewed only by start and by
+  `POST /tasks/{id}/lease`, so a hung worker behind a live heartbeat loop still loses
+  its task.
+* `heartbeat_interval_seconds` comes from `AGENT_HEARTBEAT_INTERVAL_SECONDS`.
 
 ```http
 POST /api/v1/agent/check-in
@@ -216,6 +231,134 @@ cannot change scan state.
 same transaction with the agent row locked. Otherwise it answers `400
 agent_not_assignable`. Another tenant's task is still `404`.
 
+## Agent health (Day 14)
+
+**Registration status** (`pending`, `approved`, `revoked`) and **operational status**
+(`active`, `inactive`) are operator decisions (Day 12). **Health** is an observation:
+whether an agent that is allowed to work is actually talking to the Core. It is derived
+only from `agents.last_seen_at`, which the Core sets from its own clock on check-in and
+heartbeat. Client timestamps are never used, and no new heartbeat endpoint was added.
+
+| Health | Condition | `health_reason` |
+| ------ | --------- | --------------- |
+| `active` | approved, active, silent for at most `AGENT_INACTIVE_AFTER_SECONDS` (90 s) | `heartbeat_ok` |
+| `inactive` | approved and active, silent for longer, up to `AGENT_UNREACHABLE_AFTER_SECONDS` (600 s) | `heartbeat_late` |
+| `unreachable` | approved and active, silent for longer than that | `heartbeat_missing` |
+| `unreachable` | approved and active, never seen | `never_seen` |
+| `inactive` | revoked / not approved / deactivated, however recent the heartbeat | `revoked` / `not_approved` / `deactivated` |
+
+* Boundaries are inclusive: exactly 90 s of silence is still `active`, exactly 600 s is
+  still `inactive`. A `last_seen_at` slightly in the future (clock differences between
+  Core nodes) counts as just seen.
+* Thresholds are validated at start-up: `heartbeat interval < inactive after <
+  unreachable after`, each within bounds.
+* **Live versus stored.** The admin API (`GET /api/v1/agents`, `GET
+  /api/v1/agents/{id}`) returns `health` and `health_reason` **computed at request
+  time**. The stored `agents.health_status` and `health_changed_at` exist to detect and
+  audit a change once. They are updated by check-in and heartbeat (to `active`) and by
+  the health pass.
+* **Health pass** (`AgentHealthService.evaluate`): reads all agents without locks, then
+  locks only the agents whose state changed (`FOR UPDATE SKIP LOCKED`), re-evaluates
+  them under the lock and writes the new state with an `agent.health_changed` event in
+  one transaction. Unchanged agents cost no write. An agent row that is busy (check-in,
+  heartbeat, revocation) is skipped and picked up by the next pass.
+* Health alone never takes work away: an agent with late heartbeats keeps a task while
+  its lease is valid. The lease, which the agent must keep extending, is what bounds a
+  stopped agent.
+
+## Task leases (Day 14)
+
+| Moment | `lease_expires_at` |
+| ------ | ------------------ |
+| claim (`pending → claimed`) | `claimed_at + TASK_LEASE_SECONDS` (default 300 s) |
+| start (`claimed → running`) | renewed to `started_at + lease`, never shortened |
+| `POST /tasks/{id}/lease` | `now + duration_seconds` (default: the lease; 60-3600 s), forward only |
+| release, retry, complete, fail, cancel, recovery | cleared |
+
+* The lease is a timezone-aware column on `scan_tasks`. The database enforces that a
+  lease exists **exactly** while the task is `claimed` or `running`
+  (`ck_scan_tasks_lease_matches_ownership`) and ends after the claim
+  (`ck_scan_tasks_lease_after_claim`).
+* The lease belongs to the holder (`assigned_agent_id`). No other agent can claim a
+  claimed or running task, expired or not, until recovery has returned it to the pool.
+* **Extension:** only the authenticated holder, only for a claimed or running task, and
+  only before the lease expires. A request that would shorten the lease changes nothing
+  (`changed: false`). Audited as `task.lease_extended` with the new end and length.
+* **After expiry, before recovery:** only **release** is allowed (for a claimed task).
+  Start, complete, fail, extend and a repeated claim answer `409 task_lease_expired`.
+  A running task with an expired lease waits for recovery.
+* **Expiry never means completion.** An expired task is recovered as described below,
+  never marked completed.
+
+```http
+POST /api/v1/agent/tasks/c3a9e2f1-6b4d-4e8a-8f2c-1d0e9b7a6c55/lease
+{"duration_seconds": 600}
+```
+```json
+{"task": {"id": "c3a9e2f1-…", "status": "running", "lease_expires_at": "2026-12-20T09:45:00Z", "…": "…"},
+ "changed": true}
+```
+
+Unknown fields give `422`. The agent id comes only from the certificate.
+
+## Lease recovery (Day 14)
+
+`LeaseRecoveryService.recover()` takes claimed or running tasks back when:
+
+| Reason (`recovery_reason`) | Condition | Timing |
+| -------------------------- | --------- | ------ |
+| `lease_expired` | `lease_expires_at <= now` | after expiry |
+| `agent_revoked` | the holder was revoked | immediately, even with a valid lease |
+| `agent_deactivated` | the holder was deactivated | immediately |
+| `agent_not_approved` | the holder is not approved | immediately |
+| `agent_missing` | `assigned_agent_id` names no agent of the tenant | immediately |
+
+| Task state | What recovery does | Outcome |
+| ---------- | ------------------ | ------- |
+| `claimed` | RELEASE → `pending` (no attempt was used; none is refunded) | `released` |
+| `running`, attempts left | FAIL (category `timeout` for an expired lease, otherwise `agent_error`; `failure_code` = the reason), then RETRY → `pending` | `retry_scheduled` |
+| `running`, no attempts left | FAIL; the task stays `failed` | `exhausted` (`task.recovery_exhausted`) |
+| claimed or running, scan already finished | CANCEL | `cancelled` |
+
+* Every change goes through the task state machine and the existing `retry_task` rules
+  (shared `_retry_in`). Attempt counts are never reset, and `max_attempts` is always
+  respected.
+* Completed, failed and cancelled tasks are never selected, so they are never reopened.
+* Each task is recovered in **its own transaction** with its audit events: the normal
+  `task.released` / `task.failed` / `task.retry_scheduled` / `task.cancelled` plus
+  `task.recovered` (or `task.recovery_exhausted`). All are by actor
+  `system:lease-recovery`. If any write, including an audit insert, fails, that task is
+  left exactly as it was.
+
+**Concurrency guarantees** (tested against PostgreSQL):
+
+* The candidate task is locked `FOR UPDATE SKIP LOCKED`, so parallel recovery passes
+  never pick the same task. Each task is recovered exactly once.
+* A holder's start, complete or extend locks the same task row. Either it commits first
+  (recovery then re-evaluates the task under its lock and leaves a renewed lease alone)
+  or recovery commits first (the holder then gets `404`, since the task is no longer
+  its own). There are never two owners.
+* The holder's agent row is locked `FOR SHARE SKIP LOCKED`. Revocation or reactivation
+  cannot change it mid-decision, and recovery never waits on an agent row, so it cannot
+  deadlock with the gateway's lock order (agent, then task). A busy agent row defers the
+  task to the next pass.
+* Claims racing recovery: a recovered task is claimable by other agents only after the
+  recovery transaction commits, and `claim-next` uses `SKIP LOCKED`.
+
+## Scheduling the maintenance pass
+
+`backend.agent_gateway.maintenance.run_maintenance_pass(session_factory)` runs one
+health pass, then one recovery pass (up to 100 tasks). It is the integration point for
+any scheduler, and it starts no threads, workers or queues:
+
+```bash
+python -m backend.agent_gateway.maintenance --once      # e.g. every 30-60 s from cron
+```
+
+Passes may overlap safely (`SKIP LOCKED`) and repeat cheaply (nothing to change means
+nothing is written). The CLI prints counts only. Run it at least as often as the lease
+length divided by a small factor: recovery is only as prompt as the schedule.
+
 ## Task status updates
 
 `POST /api/v1/agent/tasks/{id}/status`
@@ -242,6 +385,10 @@ agent_not_assignable`. Another tenant's task is still `404`.
 | `agent.heartbeat` | `agent:<id>` | at most once per 15 min per agent | registration and operational status |
 | `task.claimed`, `task.started`, `task.completed`, `task.failed`, `task.released` | `agent:<id>` | each change | existing Day 9 task metadata (ids, statuses, attempts, category/code) |
 | `task.assigned` | `user:<sub>` | operator reservation | agent id, previous agent id |
+| `task.lease_extended` | `agent:<id>` | each lease extension that moves the lease | agent id, new `lease_expires_at`, `lease_seconds` |
+| `agent.health_changed` | `agent:<id>` (check-in/heartbeat) or `system:agent-health` | each stored health change | `from_health`, `health`, `reason` |
+| `task.recovered` | `system:lease-recovery` | each recovered task | `recovery_reason`, `outcome`, `previous_agent_id`, `from_status`, old `lease_expires_at` |
+| `task.recovery_exhausted` | `system:lease-recovery` | recovery found no attempts left | same as `task.recovered` |
 | `scan.started` | `user:<sub>` | operator scan start | existing Day 8 metadata |
 
 * Each audit row is written in the **same transaction** as the change. If the audit
@@ -258,11 +405,19 @@ agent_not_assignable`. Another tenant's task is still `404`.
 * **No agent-to-data-source binding.** Any active agent of a tenant may claim
   unassigned tasks of that tenant, which is the existing assignment model. Use
   reservations to pin work to an agent.
-* **No lease timeouts.** A task claimed or run by an agent that disappears, or that is
-  deactivated or revoked, stays claimed or running until an operator cancels it.
-  Automatic release belongs with later heartbeat monitoring.
+* **Recovery is only as prompt as its schedule.** Nothing runs the maintenance pass
+  automatically yet. A deployment must schedule
+  `python -m backend.agent_gateway.maintenance --once`; there is no in-process worker.
+* **Pending reservations are not recovered.** A pending task *reserved* for an agent
+  that was later revoked stays reserved until an operator reassigns or cancels it (only
+  claimed and running tasks hold leases).
+* **A running task whose lease expired cannot be released by its agent** (the state
+  machine allows release only from `claimed`). It waits for the next recovery pass.
+* **Service clocks.** Leases and health use the Core's clock. Core nodes must keep their
+  clocks synchronised (NTP); skew shortens or lengthens leases by the same amount.
 * **No push.** Agents poll; there is no queue or notification channel.
-* **Heartbeat interval is advisory** (30 s); liveness is not evaluated by the Core yet.
+* **Heartbeat interval is advisory** (`AGENT_HEARTBEAT_INTERVAL_SECONDS`, 30 s). The
+  Core does not reject early or frequent heartbeats; rate limiting belongs at the proxy.
 * **No rate limiting** of agent endpoints; this belongs at the proxy.
 * **No result ingestion.** `completed` records the outcome only; findings upload comes
   later.

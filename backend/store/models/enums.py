@@ -93,6 +93,28 @@ class AgentOperationalStatus(StrEnum):
     ACTIVE = "active"
 
 
+class AgentHealth(StrEnum):
+    """Operational health derived from server-side ``last_seen_at`` (Day 14).
+
+    Distinct from the registration lifecycle: an approved, active agent can be
+    unreachable, and a revoked or deactivated agent is never ``active``.
+    """
+
+    ACTIVE = "active"
+    INACTIVE = "inactive"
+    UNREACHABLE = "unreachable"
+
+
+class AgentHealthReason(StrEnum):
+    HEARTBEAT_OK = "heartbeat_ok"
+    HEARTBEAT_LATE = "heartbeat_late"
+    HEARTBEAT_MISSING = "heartbeat_missing"
+    NEVER_SEEN = "never_seen"
+    DEACTIVATED = "deactivated"
+    REVOKED = "revoked"
+    NOT_APPROVED = "not_approved"
+
+
 class AgentRevocationReason(StrEnum):
     """Predefined revocation reasons (no free text, so nothing sensitive is stored)."""
 

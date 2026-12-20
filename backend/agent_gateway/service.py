@@ -23,6 +23,10 @@ Guarantees:
   the agent holds (claimed or running). Data-source names, references and credentials
   are never returned.
 
+* **Leases and health (Day 14).** Claims carry a lease the holder can extend
+  (:meth:`AgentGatewayService.extend_lease`). Check-in and heartbeat record server time
+  and mark the agent's stored health ``active`` (audited once per change).
+
 Lock order: agent, then task, then scan. Scan cancellation locks tasks then the scan,
 and revocation locks only the agent, so the orders are compatible.
 """
@@ -36,19 +40,23 @@ from typing import Any, Final
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from backend.agent_gateway.health import HealthThresholds, assess, record_health
 from backend.agent_registry.authentication import AgentPrincipal, agent_status_failure
 from backend.agent_registry.errors import AgentAuthenticationError, AgentAuthFailure
 from backend.agent_registry.service import AgentRegistryService
+from backend.common.config import Settings
 from backend.orchestrator import task_repository as repo
 from backend.orchestrator.errors import TaskNotFoundError
 from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, Page, check_page
 from backend.orchestrator.service import DEFAULT_LOCK_TIMEOUT_MS
 from backend.orchestrator.task_service import (
+    DEFAULT_LEASE,
     ScanTaskService,
     TaskView,
     _failure,
     _task_types,
     _view,
+    check_lease_duration,
 )
 from backend.store.models import (
     Agent,
@@ -65,7 +73,8 @@ ACTION_CHECKED_IN: Final = "agent.checked_in"
 ACTION_HEARTBEAT: Final = "agent.heartbeat"
 DEFAULT_HEARTBEAT_AUDIT_INTERVAL: Final = timedelta(minutes=15)
 HEARTBEAT_INTERVAL_SECONDS: Final = 30
-"""Interval the Core asks agents to use between heartbeats (advisory)."""
+"""Default interval the Core asks agents to use between heartbeats (advisory; configured
+by ``AGENT_HEARTBEAT_INTERVAL_SECONDS``)."""
 HELD_STATES: Final = frozenset({TaskStatus.CLAIMED, TaskStatus.RUNNING})
 
 
@@ -78,6 +87,7 @@ class AgentStatusView:
     cert_not_after: datetime
     last_seen_at: datetime
     server_time: datetime
+    heartbeat_interval_seconds: int = HEARTBEAT_INTERVAL_SECONDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,10 +121,32 @@ class AgentGatewayService:
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         lock_timeout_ms: int = DEFAULT_LOCK_TIMEOUT_MS,
         heartbeat_audit_interval: timedelta = DEFAULT_HEARTBEAT_AUDIT_INTERVAL,
+        lease_duration: timedelta = DEFAULT_LEASE,
+        health_thresholds: HealthThresholds | None = None,
     ) -> None:
-        self.tasks = ScanTaskService(session_factory, clock=clock, lock_timeout_ms=lock_timeout_ms)
+        self.tasks = ScanTaskService(
+            session_factory,
+            clock=clock,
+            lock_timeout_ms=lock_timeout_ms,
+            lease_duration=lease_duration,
+        )
         self._clock = clock
         self._heartbeat_audit_interval = heartbeat_audit_interval
+        self.health_thresholds = health_thresholds or HealthThresholds()
+
+    @classmethod
+    def from_settings(
+        cls, session_factory: Callable[[], Session], settings: Settings
+    ) -> "AgentGatewayService":
+        return cls(
+            session_factory,
+            lease_duration=timedelta(seconds=settings.task_lease_seconds),
+            health_thresholds=HealthThresholds.from_seconds(
+                settings.agent_heartbeat_interval_seconds,
+                settings.agent_inactive_after_seconds,
+                settings.agent_unreachable_after_seconds,
+            ),
+        )
 
     def _now(self) -> datetime:
         now = self._clock()
@@ -149,13 +181,20 @@ class AgentGatewayService:
             agent.last_seen_at = now
         return now
 
+    def _record_presence(self, session: Session, agent: Agent, actor: str) -> datetime:
+        """Touch ``last_seen_at`` and store the resulting health (``active`` for an agent
+        that passed :meth:`_lock_agent`). Writes and audits health only on a change."""
+        now = self._touch(agent)
+        record_health(session, agent, assess(agent, now, self.health_thresholds), now, actor)
+        return now
+
     # ------------------------------------------------------------------ presence
 
     def check_in(self, principal: AgentPrincipal) -> AgentStatusView:
         """Record the agent's presence and return its status. Always audited."""
         with self.tasks._transaction() as session:
             agent = self._lock_agent(session, principal, exclusive=True)
-            now = self._touch(agent)
+            now = self._record_presence(session, agent, principal.actor)
             AgentRegistryService._audit(session, agent, ACTION_CHECKED_IN, principal.actor, {})
             session.flush()
             last_seen = agent.last_seen_at
@@ -168,6 +207,9 @@ class AgentGatewayService:
                 cert_not_after=agent.cert_not_after,
                 last_seen_at=last_seen,
                 server_time=now,
+                heartbeat_interval_seconds=int(
+                    self.health_thresholds.heartbeat_interval.total_seconds()
+                ),
             )
 
     def heartbeat(self, principal: AgentPrincipal) -> HeartbeatView:
@@ -176,7 +218,7 @@ class AgentGatewayService:
         heartbeats, so the throttle cannot be raced)."""
         with self.tasks._transaction() as session:
             agent = self._lock_agent(session, principal, exclusive=True)
-            now = self._touch(agent)
+            now = self._record_presence(session, agent, principal.actor)
             last_audited = session.scalar(
                 select(func.max(AuditLog.timestamp)).where(
                     AuditLog.resource_type == "agent",
@@ -333,5 +375,21 @@ class AgentGatewayService:
 
         def operation(s: Session, t: uuid.UUID, tenant: uuid.UUID, agent: str) -> TaskView:
             return self.tasks._fail_in(s, t, tenant, agent, failure, code)
+
+        return self._own(principal, task_id, operation)
+
+    def extend_lease(
+        self,
+        principal: AgentPrincipal,
+        task_id: uuid.UUID,
+        *,
+        duration: timedelta | int | None = None,
+    ) -> AgentTaskView:
+        """Extend this agent's unexpired lease on a task it holds (claimed or running).
+        ``duration`` defaults to the configured lease and is bounded (60-3600 s)."""
+        length = self.tasks.lease_duration if duration is None else check_lease_duration(duration)
+
+        def operation(s: Session, t: uuid.UUID, tenant: uuid.UUID, agent: str) -> TaskView:
+            return self.tasks._extend_lease_in(s, t, tenant, agent, length)
 
         return self._own(principal, task_id, operation)
