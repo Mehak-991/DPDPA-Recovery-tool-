@@ -200,7 +200,12 @@ The existing append-only audit protection is unchanged.
 ## Known limitations
 
 * **Agent API:** delivered on Day 13 ([agents.md](agents.md)).
-* **No execution and no automatic retry worker.** Since Day 14, leases bound how long a
+* **Execution:** since Day 15 the Scanner Agent runtime executes `discover_assets`
+  tasks ([agents.md](agents.md#scanner-agent-runtime-day-15)). It accepts only the
+  `schemas` and `incremental` parameters listed above. Other task types have no handler
+  yet, and an agent never claims a type it has no handler for. Results stay on the
+  agent; the task records only `completed` or a safe failure.
+* **No automatic retry worker.** Since Day 14, leases bound how long a
   vanished agent can hold a task. Recovery runs only when the maintenance pass is
   scheduled (`python -m backend.agent_gateway.maintenance --once`).
 * **Scan and task lifecycles are linked through `ScanTaskCoordinator` (Day 10,

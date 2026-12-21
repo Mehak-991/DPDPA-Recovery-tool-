@@ -106,5 +106,22 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   * a deployed scheduler for the maintenance pass;
   * clearing pending reservations of revoked agents;
   * health dashboards and alerting.
+* **Scanner Agent runtime (Day 15, `discover_assets` done).** `python -m agent.runtime`:
+  * mTLS client (stdlib, TLS 1.2+, strict verification), check-in and heartbeats;
+  * claim, confirmed start and a confirmed lease before execution, with conservative
+    lease renewal;
+  * a closed handler registry with `discover_assets` on the existing PostgreSQL, MySQL
+    and S3 connectors;
+  * fail-closed source material (local sources file, `DPDPA_SRC_*` secrets) and
+    sanitized failure reports.
+
+  No Core changes or migration ([agents.md](agents.md#scanner-agent-runtime-day-15)).
+  Still pending:
+  * a result-ingestion API (results stay on the agent; discovered assets do not become
+    `data_assets`);
+  * a vault-backed `SourceMaterialProvider`;
+  * the remaining task types (`extract_metadata`, `sample_data`, `classify`, `store`);
+  * saving S3 snapshots after accepted ingestion;
+  * an agent installer, service unit and live S3/MinIO tests.
 * **End to end.** Driving connectors through the registry from dispatched scans,
   agent-to-Core transport with authentication, and console views (see [week1-demo-note.md](week1-demo-note.md#planned-for-next-week)).

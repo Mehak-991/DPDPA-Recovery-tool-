@@ -1,4 +1,4 @@
-# Scanner Agent communication (Day 13), health and task leases (Day 14)
+# Scanner Agent communication (Day 13), health and task leases (Day 14), runtime (Day 15)
 
 Registered Scanner Agents talk to the Central Discovery Core through a small HTTP API
 under `/api/v1/agent`. An agent can:
@@ -15,9 +15,13 @@ and [Lease recovery](#lease-recovery-day-14)).
 The registry, agent lifecycle and certificate identities are described in
 [agent-registry.md](agent-registry.md) (Day 12).
 
-**Not included (later stages):** scanner execution, database or S3 scanning, PII
-classification, result ingestion, Celery/Redis dispatch, push notifications to agents,
-monitoring dashboards and an agent installer.
+Since Day 15 the **Scanner Agent runtime** (`agent/runtime/`) uses this API to execute
+`discover_assets` tasks against PostgreSQL, MySQL and S3. See
+[Scanner Agent runtime](#scanner-agent-runtime-day-15).
+
+**Not included (later stages):** other task types (metadata extraction, sampling,
+classification), PII classification in the runtime, result ingestion, Celery/Redis
+dispatch, push notifications to agents, monitoring dashboards and an agent installer.
 
 Code:
 * `backend/api/agent_auth.py`: the trusted-proxy mTLS boundary;
@@ -420,4 +424,233 @@ length divided by a small factor: recovery is only as prompt as the schedule.
   Core does not reject early or frequent heartbeats; rate limiting belongs at the proxy.
 * **No rate limiting** of agent endpoints; this belongs at the proxy.
 * **No result ingestion.** `completed` records the outcome only; findings upload comes
-  later.
+  later. Discovery results stay on the agent (see the runtime limitations below).
+
+## Scanner Agent runtime (Day 15)
+
+The runtime is the process that runs inside the client's environment. It pulls tasks
+from the Core over mutual TLS and executes them with a **closed set of handlers**. It
+keeps their leases alive and reports outcomes as safe codes only. It never imports Core
+code (`backend`), and the Core never sends it connection details or credentials.
+
+Code (`agent/runtime/`):
+
+| Module | Role |
+| ------ | ---- |
+| `config.py` | `AgentRuntimeConfig` from `DPDPA_AGENT_*` variables, strictly validated |
+| `transport.py` | stdlib `http.client` over TLS 1.2+ with a client certificate (mTLS) |
+| `core_client.py` | typed client for `/api/v1/agent`; status codes become typed errors |
+| `engine.py` | `AgentRuntime`: check-in, heartbeats, claim, start, execute, report |
+| `lease.py` | `LeaseKeeper`: conservative lease renewal and ownership tracking |
+| `handlers.py` | `TaskHandler` protocol, `TaskHandlerRegistry`, cancellation token |
+| `discover.py` | `DiscoverAssetsHandler` on the existing connector registry |
+| `credentials.py` | `SourceMaterialProvider` (fail-closed) and the local provider |
+| `errors.py` | `TaskFailure`, failure categories (mirroring the Core), safe codes |
+| `bootstrap.py`, `__main__.py` | assembly and `python -m agent.runtime` |
+
+### Configuration
+
+| Variable | Default | Meaning |
+| -------- | ------- | ------- |
+| `DPDPA_AGENT_CORE_URL` | required | `https://` base URL of the Core (no credentials, query or fragment) |
+| `DPDPA_AGENT_CLIENT_CERT` | required | agent certificate (PEM), registered in the Core |
+| `DPDPA_AGENT_CLIENT_KEY` | required | its private key (PEM); stays on the agent host |
+| `DPDPA_AGENT_CA_BUNDLE` | required | CA bundle that verifies the Core's server certificate |
+| `DPDPA_AGENT_SOURCES_FILE` | none | local sources file (below); without it every task fails closed |
+| `DPDPA_AGENT_POLL_SECONDS` | 10 | idle poll interval (1–300) |
+| `DPDPA_AGENT_REQUEST_TIMEOUT_SECONDS` | 15 | per-request timeout (1–120) |
+| `DPDPA_AGENT_LEASE_SECONDS` | 300 | lease duration requested on renewal (60–3600) |
+| `DPDPA_AGENT_SHUTDOWN_GRACE_SECONDS` | 30 | how long a running task may finish after a stop signal (0–300) |
+| `DPDPA_AGENT_MAX_ASSETS` | 10000 | discovery bound per task (1–100000) |
+| `DPDPA_AGENT_STATE_DIR` | per-user | existing S3 snapshot store location (Day 6) |
+
+Configuration errors name the setting, never its value. Files are checked at start-up.
+
+### Transport and mTLS
+
+* TLS 1.2 or newer, `CERT_REQUIRED` and hostname verification. Verification can't be
+  turned off.
+* The client certificate and key are loaded once into an `ssl.SSLContext`.
+* No redirects are followed (a 3xx is a rejected request), and response bodies are
+  capped at 1 MiB.
+* Network and TLS failures keep only the exception class name.
+* The agent sends no agent id or tenant id. Its identity is its certificate, verified
+  at the proxy (see [mTLS infrastructure requirements](#mtls-infrastructure-requirements)).
+
+### Lifecycle
+
+```
+check-in ─► heartbeat thread ─► loop:
+   claim-next(task_types = registered handlers)
+     └─ none ─► wait poll interval
+     └─ task ─► handler known? ──no──► release
+                stopping?      ──yes─► release
+                start ─► 401: stop · 5xx/network: try release, abandon · 4xx: release
+                lease confirmed (one synchronous extension) ──no──► abandon
+                execute in a worker thread while the lease keeper renews
+                   lease lost / shutdown grace exceeded ─► abandon (no report)
+                report completed | failed(category, code), only while the lease is held
+```
+
+Runtime rules, each enforced in `engine.py` and covered by tests:
+
+* **No execution without a confirmed claim, start and lease.** If the start can't be
+  confirmed (the Core was unreachable), the task is released if possible and never
+  executed.
+* **No duplicate execution.** Claims are atomic in the Core (`SKIP LOCKED`). A runtime
+  processes one task at a time, and a task is executed only by the agent whose start the
+  Core accepted.
+* **No execution after losing the lease.** The keeper cancels the task's token, the
+  handler stops at its next safe point, and nothing is reported.
+* **Inactive or revoked agents stop.** Any 401 (check-in, heartbeat, claim, start,
+  lease or report) stops the runtime. A running task is abandoned and the Core's
+  recovery takes it back.
+* **Scan cancellation stops execution.** Cancelling the scan cancels its tasks. The next
+  lease extension is refused (409) and the task is abandoned without a report.
+* **No false success.** A task counts as completed only when the Core accepts the
+  report. Otherwise the result is `unreported`. Transient errors are retried up to 3
+  times, each time only while the lease is still held.
+* **No dynamic code.** Handlers are registered in code (`bootstrap.build_handlers`).
+  Task parameters are data validated against an allow-list. There is no `eval`/`exec`,
+  shell, `subprocess` or pickle; a test scans the package for these.
+
+### Lease renewal
+
+`LeaseKeeper` sends one extension before execution and then one every third of the
+lease, on a background thread. Its local deadline is the *time the request was sent*
+plus the requested duration. That is never later than the Core's own expiry, so clock
+differences between agent and Core don't matter.
+
+| Renewal answer | Effect |
+| -------------- | ------ |
+| 200 | deadline moves forward |
+| 401 | lost; the runtime stops |
+| 404 / 409 (`task_lease_expired`, `invalid_task_transition`, recovered, cancelled) | lost; task abandoned |
+| other 4xx | lost (`extension_rejected`) |
+| 5xx / network | retried every second; ownership lasts only until the local deadline minus a margin of `min(30 s, lease/10)` |
+
+A network outage never results in assumed ownership. Before reporting, the runtime
+checks the lease again.
+
+### Handlers and `discover_assets`
+
+The only registered handler is `DiscoverAssetsHandler`. It reuses the existing
+connector registry (`agent.connectors.build_default_registry`: PostgreSQL, MySQL, S3).
+No new connectors were added.
+
+* **Parameters:** only `schemas` and `incremental` are accepted. Anything else fails
+  with `configuration` / `invalid_parameters`.
+* **Databases:** read-only `list_assets`, bounded by `DPDPA_AGENT_MAX_ASSETS`.
+  * The engine uses `NullPool`, a 10 s connect timeout and, for MySQL, a 60 s read
+    timeout. It is disposed after every task.
+  * Requested schemas must lie within the source's local `schemas` allow-list, else
+    `authorization` / `schema_not_allowed`.
+* **S3:** read-only listing.
+  * With `incremental` and a state directory, new/changed/unchanged/removed counts come
+    from the existing snapshot store (read-only `plan`).
+  * Snapshots are not saved by the runtime, and object contents are never read.
+* **Output:** asset id, kind, container, size, ETag and last-modified only. No rows, no
+  object contents, no credentials. The Core receives only the status. The full result
+  stays in the agent process (`AgentRuntime.last_outcome`), and only counts are logged.
+
+### Source material (credentials)
+
+A task names only its `source_id` and `source_type`. The agent resolves connection
+details locally through a `SourceMaterialProvider`. Resolution happens once per task,
+after the start is confirmed. Values are held in memory only and are excluded from
+`repr` and from messages.
+
+* `UnconfiguredSourceMaterialProvider` (no sources file) fails every task with
+  `configuration` / `credentials_not_configured`.
+* `LocalSourceMaterialProvider` reads a JSON file of **non-secret** settings per source
+  UUID:
+  * database passwords come from environment variables named in the file, restricted
+    to `DPDPA_SRC_*`;
+  * S3 uses the standard AWS chain, optionally with a named profile;
+  * inline secrets (`password`, `url`, `dsn`, keys, tokens) are rejected.
+
+```json
+{"sources": {
+  "1f4b2c6d-8e9a-4b3c-9d7e-5a6b7c8d9e0f": {
+    "type": "postgresql", "host": "db.internal", "port": 5432, "database": "crm",
+    "username": "dpdpa_reader", "password_env": "DPDPA_SRC_CRM_PASSWORD",
+    "schemas": ["public"], "sslmode": "verify-full"},
+  "7a1c9e2b-3d4f-4a5b-8c6d-0e1f2a3b4c5d": {
+    "type": "s3", "bucket": "acme-exports", "prefix": "hr/", "region": "ap-south-1",
+    "profile": "dpdpa-readonly"}}}
+```
+
+**Vault contract** (for a future `VaultSourceMaterialProvider`; no vault client is
+included and no vault API is assumed):
+* implement `resolve(source_id, source_type)` and return `DatabaseMaterial` or
+  `S3Material`, keyed by the source UUID. The Core's `data_sources.vault_ref` names the
+  secret's location *inside the client environment*;
+* on any failure raise `CredentialUnavailableError` with one of `not_configured`,
+  `unknown_source`, `type_mismatch`, `invalid_definition` or `secret_missing`;
+* never put secret values or vault paths in messages, and never cache secrets beyond
+  one task.
+
+### Failure reporting
+
+Failures are reported as `(failure_category, failure_code)` only. The category is one
+of the Core's `FailureCategory` values; anything else is sent as `internal`. Codes match
+`[A-Za-z0-9_.:-]{1,64}`, otherwise they are dropped. Exception messages are never sent.
+
+| Situation | Category / code |
+| --------- | --------------- |
+| unknown parameter | `configuration` / `invalid_parameters` |
+| source type without a connector | `unsupported_operation` / `unsupported_source_type` |
+| source material unavailable | `configuration` / `credentials_<reason>` |
+| schema outside the local allow-list | `authorization` / `schema_not_allowed` |
+| connector error | the connector's category (`connection`, `authentication`, `authorization`, `not_found`, `timeout`, ...) / its cause code |
+| unexpected handler exception | `agent_error` / `handler_error` (only the class name is logged) |
+
+### Running
+
+```bash
+export DPDPA_AGENT_CORE_URL=https://core.example.internal
+export DPDPA_AGENT_CLIENT_CERT=/etc/dpdpa-agent/agent.crt
+export DPDPA_AGENT_CLIENT_KEY=/etc/dpdpa-agent/agent.key
+export DPDPA_AGENT_CA_BUNDLE=/etc/dpdpa-agent/core-ca.pem
+export DPDPA_AGENT_SOURCES_FILE=/etc/dpdpa-agent/sources.json
+export DPDPA_SRC_CRM_PASSWORD=...   # from the host's secret store, not a file
+uv run python -m agent.runtime          # until SIGINT/SIGTERM
+uv run python -m agent.runtime --once   # one claim attempt, then exit (cron, testing)
+```
+
+Exit codes: `0` normal, `2` configuration error, `3` rejected by the Core (401). On
+SIGINT/SIGTERM no new task is claimed. A running task gets the grace period; after
+that it is abandoned and recovery takes it back.
+
+### Tests
+
+* `tests/unit/test_agent_runtime.py`: lifecycle, lease keeper, Core error mapping,
+  reporting, shutdown, credentials, config, handlers and S3 discovery (botocore
+  Stubber). Runs against an in-memory fake Core.
+* `tests/unit/test_agent_runtime_tls.py`: real local TLS server with a throwaway CA.
+  Covers mutual auth, an untrusted CA, hostname mismatch, a missing client certificate,
+  no redirects and the response cap.
+* `tests/integration/test_agent_runtime_postgres.py`: the real Core app and PostgreSQL.
+  * Full lifecycle with discovery of a synthetic schema, and sanitized failures.
+  * Two agents racing for one task.
+  * Revocation before and during execution, scan cancellation, lease expiry and
+    recovery by another agent, and shutdown.
+  * MySQL discovery when `TEST_MYSQL_URL` is set.
+
+### Runtime limitations
+
+* **Results are agent-local.** There is no result-ingestion API. The Core records only
+  `completed` / `failed`, and the runtime never claims central persistence. Discovered
+  assets do not become `data_assets` rows yet.
+* **One task at a time** per runtime process. Run more processes (each with its own
+  certificate) for parallelism.
+* **No vault integration.** Only the local sources file and environment secrets exist.
+  A vault provider must implement the contract above.
+* **S3 incremental snapshots are not saved** by the runtime (counts only). Saving them
+  belongs with result ingestion, so a failed task cannot advance the baseline.
+* **No live S3 test.** S3 discovery is tested with the botocore Stubber; the repo has no
+  MinIO or AWS test account.
+* **No agent installer or service unit.** Packaging and process supervision (systemd,
+  Windows service) are deployment work.
+* **An abandoned worker thread** finishes its current connector call (bounded by the
+  timeouts) before it notices cancellation. Its result is discarded.

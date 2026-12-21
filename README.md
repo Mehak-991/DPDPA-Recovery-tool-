@@ -7,7 +7,7 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 14, agent health monitoring and task lease management. PostgreSQL/Redis services,
+> **Status:** Day 15, Scanner Agent runtime (`discover_assets` execution). PostgreSQL/Redis services,
 > schema and migrations exist. The Core manages scan lifecycles and persistent scan
 > tasks (claiming, retries, audit; no execution yet), creates and cancels a scan's tasks
 > atomically, and exposes them through an OIDC/JWT-authenticated, tenant-isolated REST
@@ -19,7 +19,10 @@ principal rights requests, retention, and breach response.
 > ([docs/agents.md](docs/agents.md)). Claims carry extendable leases. A schedulable
 > maintenance pass evaluates agent health from server-side heartbeats and recovers tasks
 > whose lease expired or whose agent was revoked or deactivated, within the existing
-> retry limits.
+> retry limits. The Scanner Agent runtime (`python -m agent.runtime`) pulls tasks over
+> mTLS, confirms start and lease before executing, and runs `discover_assets` against
+> PostgreSQL, MySQL and S3. Credentials are resolved locally and fail closed. Results
+> stay on the agent; there is no result ingestion yet.
 > The
 > Scanner Agent reads PostgreSQL, MySQL and Amazon S3 through one connector contract,
 > detects seven personal-data categories, validates checksums, masks values, scores
@@ -124,6 +127,7 @@ Runs **inside the client's environment**.
 │   │   └── migrations/   #     Alembic environment + versions/
 │   └── ...               #   connectors, orchestrator, risk, rights, ...
 ├── agent/                # Scanner Agent (Python package, runs in client env)
+│   ├── runtime/          #   task runtime: mTLS client, leases, handlers, credentials
 │   ├── extractor/        #   read-only samplers (≤ 1,000 rows): PostgreSQL, MySQL
 │   ├── connectors/       #   contract, capabilities, registry, errors, DB + S3 adapters
 │   │   └── s3/           #     read-only Amazon S3 connector (boto3)

@@ -1,0 +1,331 @@
+"""Scanner Agent execution engine: one task at a time, pull-based.
+
+Lifecycle of one task (:meth:`AgentRuntime.run_once`):
+
+1. ``claim-next`` for the task types this agent has handlers for (the Core's
+   ``SKIP LOCKED`` claim guarantees no other agent receives the same task);
+2. ``start`` (the Core checks ownership, lease, scan status and attempts). **Nothing
+   executes before a successful claim and start.** A refused start releases the task;
+3. the :class:`LeaseKeeper` confirms the lease and keeps renewing it in the background;
+4. parameters are validated and the handler runs in a worker thread;
+5. the outcome is reported (``completed``, or ``failed`` with a predefined category and
+   short code) **only while the lease is still confirmed**. If ownership was lost
+   (expired, recovered, cancelled with its scan, agent revoked), the outcome is
+   discarded and never reported as success.
+
+Shutdown (:meth:`AgentRuntime.request_stop`): no new claims; a claimed task that has
+not started is released; a running task has ``shutdown_grace_seconds`` to finish and
+report, after which it is abandoned unreported (its lease lapses and Day 14 recovery
+returns it to the pool). A 401 from the Core stops the runtime at once.
+
+Logs contain task ids, outcomes, categories and counts only.
+"""
+
+import logging
+import threading
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any, Final
+
+from agent.runtime.core_client import (
+    AgentUnauthorized,
+    CoreClient,
+    CoreError,
+    CoreUnavailable,
+    TaskInfo,
+)
+from agent.runtime.errors import TaskFailure
+from agent.runtime.handlers import (
+    CancelToken,
+    TaskCancelled,
+    TaskContext,
+    TaskHandlerRegistry,
+    TaskOutcome,
+    UnsupportedTaskTypeError,
+)
+from agent.runtime.lease import LeaseKeeper
+
+logger = logging.getLogger(__name__)
+
+REPORT_ATTEMPTS: Final = 3
+JOIN_STEP_SECONDS: Final = 0.2
+
+
+class RunResult(StrEnum):
+    IDLE = "idle"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    """The task's failure was reported to the Core."""
+    RELEASED = "released"
+    ABANDONED = "abandoned"
+    """Ownership lost or shutdown: nothing was reported; Core recovery takes over."""
+    UNREPORTED = "unreported"
+    """The handler finished but the Core never confirmed the report."""
+    CORE_UNAVAILABLE = "core_unavailable"
+    UNAUTHORIZED = "unauthorized"
+    STOPPED = "stopped"
+
+
+@dataclass
+class _Holder:
+    outcome: TaskOutcome | None = None
+    error: BaseException | None = None
+
+
+class AgentRuntime:
+    def __init__(
+        self,
+        client: CoreClient,
+        handlers: TaskHandlerRegistry,
+        *,
+        lease_seconds: int = 300,
+        lease_renew_seconds: float | None = None,
+        poll_seconds: float = 10.0,
+        shutdown_grace_seconds: float = 30.0,
+        report_retry_seconds: float = 2.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        self._client = client
+        self._handlers = handlers
+        self._lease_seconds = lease_seconds
+        self._lease_renew = lease_renew_seconds
+        self._poll = poll_seconds
+        self._grace = shutdown_grace_seconds
+        self._report_retry = report_retry_seconds
+        self._clock = clock
+        self._stopping = threading.Event()
+        self._stop_requested_at: float | None = None
+        self._unauthorized = False
+        self.last_outcome: TaskOutcome | None = None
+        """The latest successful handler outcome (kept on the agent only)."""
+
+    def __repr__(self) -> str:
+        return "AgentRuntime()"
+
+    # ------------------------------------------------------------------ control
+
+    @property
+    def stopping(self) -> bool:
+        return self._stopping.is_set()
+
+    def request_stop(self) -> None:
+        if not self._stopping.is_set():
+            self._stop_requested_at = self._clock()
+            self._stopping.set()
+            logger.info("Shutdown requested")
+
+    def _unauthorized_stop(self) -> RunResult:
+        if not self._unauthorized:
+            logger.error("The Core rejected this agent (401); stopping")
+        self._unauthorized = True
+        self.request_stop()
+        return RunResult.UNAUTHORIZED
+
+    # ------------------------------------------------------------------ one task
+
+    def run_once(self) -> RunResult:
+        if self.stopping:
+            return RunResult.STOPPED
+        try:
+            task = self._client.claim_next(self._handlers.task_types())
+        except AgentUnauthorized:
+            return self._unauthorized_stop()
+        except CoreError:
+            return RunResult.CORE_UNAVAILABLE
+        if task is None:
+            return RunResult.IDLE
+        logger.info("Claimed task %s (%s)", task.task_id, task.task_type)
+        try:
+            handler = self._handlers.get(task.task_type)
+        except UnsupportedTaskTypeError:
+            return self._release(task, "unsupported_task_type")
+        if self.stopping:
+            return self._release(task, "shutdown")
+        try:
+            self._client.start(task.task_id)
+        except AgentUnauthorized:
+            return self._unauthorized_stop()
+        except CoreUnavailable:
+            # Unknown whether the start happened; releasing works only if it did not.
+            # Never execute without a confirmed start.
+            self._release(task, "start_unconfirmed")
+            return RunResult.ABANDONED
+        except CoreError as exc:
+            return self._release(task, exc.code or "start_refused")
+        return self._execute(task, handler)
+
+    def _release(self, task: TaskInfo, why: str) -> RunResult:
+        try:
+            self._client.release(task.task_id)
+        except AgentUnauthorized:
+            return self._unauthorized_stop()
+        except CoreError:
+            logger.info("Could not release task %s (%s); leaving it to recovery", task.task_id, why)
+            return RunResult.ABANDONED
+        logger.info("Released task %s (%s)", task.task_id, why)
+        return RunResult.RELEASED
+
+    def _execute(self, task: TaskInfo, handler: Any) -> RunResult:
+        cancel = CancelToken()
+        keeper = LeaseKeeper(
+            self._client, task.task_id, cancel, lease_seconds=self._lease_seconds,
+            renew_interval_seconds=self._lease_renew, clock=self._clock,
+        )  # fmt: skip
+        try:
+            if not keeper.start():
+                return self._after_loss(keeper)
+            context = TaskContext(task, cancel)
+            holder = _Holder()
+            worker = threading.Thread(
+                target=self._run_handler,
+                args=(handler, context, holder),
+                name=f"task-{task.task_id}",
+                daemon=True,
+            )
+            worker.start()
+            while worker.is_alive():
+                worker.join(JOIN_STEP_SECONDS)
+                if keeper.lost_reason is not None:
+                    break
+                if self._grace_exceeded():
+                    cancel.cancel("shutdown")
+                    break
+            if worker.is_alive():
+                # Lease lost or shutdown grace exceeded: abandon without reporting.
+                # The handler stops at its next safe point; it holds no lease.
+                logger.warning("Abandoned task %s while running", task.task_id)
+                return self._after_loss(keeper)
+            if isinstance(holder.error, TaskCancelled) or not keeper.owned():
+                return self._after_loss(keeper)
+            return self._report(task, keeper, holder)
+        finally:
+            keeper.stop()
+
+    def _grace_exceeded(self) -> bool:
+        started = self._stop_requested_at
+        return started is not None and self._clock() - started >= self._grace
+
+    def _after_loss(self, keeper: LeaseKeeper) -> RunResult:
+        if keeper.unauthorized:
+            return self._unauthorized_stop()
+        return RunResult.ABANDONED
+
+    @staticmethod
+    def _run_handler(handler: Any, context: TaskContext, holder: _Holder) -> None:
+        try:
+            parameters = handler.validate(context.task.parameters)
+            context.check()
+            holder.outcome = handler.run(context, parameters)
+        except BaseException as exc:
+            holder.error = exc
+
+    # ------------------------------------------------------------------ reporting
+
+    def _report(self, task: TaskInfo, keeper: LeaseKeeper, holder: _Holder) -> RunResult:
+        error = holder.error
+        if error is None and holder.outcome is not None:
+
+            def send() -> object:
+                return self._client.complete(task.task_id)
+
+            result = RunResult.COMPLETED
+            label = "completed"
+        else:
+            if isinstance(error, TaskFailure):
+                failure = error
+            else:
+                cause = type(error).__name__ if error is not None else "NoOutcome"
+                logger.error("Task %s handler error (%s)", task.task_id, cause)
+                failure = TaskFailure("agent_error", "handler_error", cause_type=cause)
+
+            def send() -> object:
+                return self._client.fail(task.task_id, failure.category, failure.code)
+
+            result = RunResult.FAILED
+            label = f"failed:{failure.category}:{failure.code}"
+        for attempt in range(1, REPORT_ATTEMPTS + 1):
+            if not keeper.owned():
+                return self._after_loss(keeper)
+            try:
+                send()
+            except AgentUnauthorized:
+                return self._unauthorized_stop()
+            except CoreUnavailable:
+                if attempt < REPORT_ATTEMPTS and self._report_retry > 0:
+                    # Not interrupted by shutdown: a finished outcome is worth reporting.
+                    time.sleep(min(self._report_retry * attempt, 5.0))
+                continue
+            except CoreError as exc:  # TaskGone, TaskConflict, rejected, protocol
+                logger.warning(
+                    "Core refused the report for task %s (%s); not reported",
+                    task.task_id,
+                    exc.code or type(exc).__name__,
+                )
+                return RunResult.UNREPORTED
+            if holder.outcome is not None and result is RunResult.COMPLETED:
+                self.last_outcome = holder.outcome
+                logger.info("Task %s %s %s", task.task_id, label, dict(holder.outcome.summary))
+            else:
+                logger.info("Task %s %s", task.task_id, label)
+            return result
+        logger.warning("Task %s outcome could not be reported (Core unavailable)", task.task_id)
+        return RunResult.UNREPORTED
+
+    # ------------------------------------------------------------------ loop
+
+    def check_in(self) -> int | None:
+        """Check in until it succeeds; returns the heartbeat interval, or ``None`` when
+        stopping or unauthorized."""
+        while not self.stopping:
+            try:
+                return self._client.check_in().heartbeat_interval_seconds
+            except AgentUnauthorized:
+                self._unauthorized_stop()
+                return None
+            except CoreError:
+                logger.info("Check-in failed: Core unavailable; retrying")
+                self._stopping.wait(self._poll)
+        return None
+
+    def _heartbeat_loop(self, interval: float) -> None:
+        while not self._stopping.wait(interval):
+            try:
+                self._client.heartbeat()
+            except AgentUnauthorized:
+                self._unauthorized_stop()
+                return
+            except CoreError:
+                logger.info("Heartbeat failed: Core unavailable")
+
+    def run_forever(
+        self, *, max_tasks: int | None = None, stop_when_idle: bool = False
+    ) -> RunResult:
+        """Check in, heartbeat in the background, and process tasks until stopped, after
+        ``max_tasks`` task attempts, or (``stop_when_idle``) when no task is available
+        or the Core cannot be reached."""
+        interval = self.check_in()
+        if interval is None:
+            return RunResult.UNAUTHORIZED if self._unauthorized else RunResult.STOPPED
+        heartbeat = threading.Thread(
+            target=self._heartbeat_loop, args=(max(1, interval),), name="heartbeat", daemon=True
+        )
+        heartbeat.start()
+        handled = 0
+        result = RunResult.STOPPED
+        try:
+            while not self.stopping:
+                result = self.run_once()
+                if result not in (RunResult.IDLE, RunResult.CORE_UNAVAILABLE, RunResult.STOPPED):
+                    handled += 1
+                if max_tasks is not None and handled >= max_tasks:
+                    break
+                if stop_when_idle and result in (RunResult.IDLE, RunResult.CORE_UNAVAILABLE):
+                    break
+                if result not in (RunResult.COMPLETED, RunResult.FAILED):
+                    self._stopping.wait(self._poll)
+        finally:
+            self._stopping.set()
+            heartbeat.join(timeout=5)
+        return RunResult.UNAUTHORIZED if self._unauthorized else result
