@@ -7,7 +7,7 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 15, Scanner Agent runtime (`discover_assets` execution). PostgreSQL/Redis services,
+> **Status:** Day 16, Core maintenance scheduler (automated health and task recovery). PostgreSQL/Redis services,
 > schema and migrations exist. The Core manages scan lifecycles and persistent scan
 > tasks (claiming, retries, audit; no execution yet), creates and cancels a scan's tasks
 > atomically, and exposes them through an OIDC/JWT-authenticated, tenant-isolated REST
@@ -16,8 +16,9 @@ principal rights requests, retention, and breach response.
 > a mutual-TLS verification contract ([docs/agent-registry.md](docs/agent-registry.md)).
 > Registered agents check in, send heartbeats, and retrieve, claim, start and report
 > their tasks through `/api/v1/agent` behind a trusted-proxy mTLS boundary
-> ([docs/agents.md](docs/agents.md)). Claims carry extendable leases. A schedulable
-> maintenance pass evaluates agent health from server-side heartbeats and recovers tasks
+> ([docs/agents.md](docs/agents.md)). Claims carry extendable leases. A maintenance
+> scheduler (`python -m backend.agent_gateway.maintenance --loop`, a standalone process)
+> periodically evaluates agent health from server-side heartbeats and recovers tasks
 > whose lease expired or whose agent was revoked or deactivated, within the existing
 > retry limits. The Scanner Agent runtime (`python -m agent.runtime`) pulls tasks over
 > mTLS, confirms start and lease before executing, and runs `discover_assets` against
@@ -116,7 +117,7 @@ Runs **inside the client's environment**.
 ├── backend/              # Central Discovery Core (Python package)
 │   ├── api/              #   FastAPI app (main.py), auth, errors, v1 scan/task/agent routes
 │   ├── agent_registry/   #   agent identities: certificates, lifecycle, mTLS authenticator
-│   ├── agent_gateway/    #   agent check-in/heartbeat/task operations on the task service
+│   ├── agent_gateway/    #   agent check-in/heartbeat/tasks, health, lease recovery, scheduler
 │   ├── common/           #   settings (config.py) and shared utilities
 │   ├── orchestrator/     #   scan + task state machines, services, coordinator, progress
 │   ├── store/            #   database layer

@@ -74,6 +74,23 @@ class Settings(BaseSettings):
     """Default task lease granted on claim and start, and by an extension without a
     requested duration."""
 
+    # Maintenance scheduler (Day 16): ``python -m backend.agent_gateway.maintenance --loop``
+    # runs the health and lease-recovery pass every interval.
+    maintenance_interval_seconds: int = Field(default=30, ge=5, le=3600)
+    """Time between the start of one maintenance pass and the next."""
+    maintenance_recovery_batch_limit: int = Field(default=100, ge=1, le=1000)
+    """Tasks recovered per batch (one transaction per task)."""
+    maintenance_max_batches_per_pass: int = Field(default=10, ge=1, le=100)
+    """Full batches drained in one pass before waiting for the next."""
+    maintenance_max_backoff_seconds: int = Field(default=300, ge=5, le=3600)
+    """Upper bound of the wait after consecutive failed passes."""
+
+    @model_validator(mode="after")
+    def _maintenance_backoff_bound(self) -> Self:
+        if self.maintenance_max_backoff_seconds < self.maintenance_interval_seconds:
+            raise ValueError("maintenance max backoff must be at least the maintenance interval")
+        return self
+
     @model_validator(mode="after")
     def _ordered_health_thresholds(self) -> Self:
         if not (

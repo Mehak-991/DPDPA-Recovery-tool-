@@ -30,11 +30,15 @@ no longer eligible) or waits and then sees the recovered task. The holder's agen
 locked ``FOR SHARE SKIP LOCKED``, so revocation or reactivation cannot change it during
 the decision; an agent row busy with check-in, heartbeat or revocation makes the task
 wait for the next pass rather than block. If anything fails (including the audit
-insert), the transaction rolls back and the task is unchanged.
+insert), the transaction rolls back and the task is unchanged. Since Day 16 such a
+failure is isolated: the task is skipped for the rest of the call and counted in
+``RecoveryResult.failed``, and the other candidates are still recovered. Only a failure
+to select a candidate at all (the database is unusable) is raised.
 """
 
+import logging
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -57,6 +61,8 @@ from backend.store.models import (
 )
 
 RECOVERY_ACTOR: Final = "system:lease-recovery"
+logger = logging.getLogger(__name__)
+
 ACTION_RECOVERED: Final = "task.recovered"
 ACTION_RECOVERY_EXHAUSTED: Final = "task.recovery_exhausted"
 DEFAULT_BATCH_LIMIT: Final = 100
@@ -93,6 +99,11 @@ class RecoveryResult:
     recovered: tuple[RecoveredTask, ...]
     skipped: int
     """Candidates left for a later pass (agent row busy, or no longer eligible)."""
+    failed: int = 0
+    """Candidates whose recovery transaction failed and was rolled back (Day 16); they
+    are skipped for the rest of the call and retried by a later pass."""
+    failed_task_ids: tuple[uuid.UUID, ...] = ()
+    """Their ids, so a caller draining several batches can ``exclude`` them."""
 
 
 def _reason(agent: Agent | None, task: ScanTask, now: datetime) -> RecoveryReason | None:
@@ -130,10 +141,15 @@ class LeaseRecoveryService:
         return now if now.tzinfo else now.replace(tzinfo=UTC)
 
     def recover(
-        self, *, tenant_id: uuid.UUID | None = None, limit: int = DEFAULT_BATCH_LIMIT
+        self,
+        *,
+        tenant_id: uuid.UUID | None = None,
+        limit: int = DEFAULT_BATCH_LIMIT,
+        exclude: Collection[uuid.UUID] = (),
     ) -> RecoveryResult:
         """Recover up to ``limit`` tasks (optionally of one tenant), one transaction per
-        task, so one failure never undoes another task's recovery."""
+        task, so one failure never undoes another task's recovery. Tasks in ``exclude``
+        are not considered (for example ones that already failed in this pass)."""
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
@@ -143,18 +159,40 @@ class LeaseRecoveryService:
         if tenant_id is not None and not isinstance(tenant_id, uuid.UUID):
             raise ValueError("tenant_id must be a UUID")
         recovered: list[RecoveredTask] = []
-        passed: set[uuid.UUID] = set()
+        passed: set[uuid.UUID] = set(exclude)
+        failures: list[uuid.UUID] = []
         while len(recovered) < limit:
-            with self.tasks._transaction() as session:
-                task = self._next_candidate(session, self._now(), tenant_id, passed)
-                if task is None:
-                    break
-                result = self._recover_one(session, task)
-                if result is None:
-                    passed.add(task.id)
-                else:
-                    recovered.append(result)
-        return RecoveryResult(recovered=tuple(recovered), skipped=len(passed))
+            candidate: uuid.UUID | None = None
+            try:
+                with self.tasks._transaction() as session:
+                    task = self._next_candidate(session, self._now(), tenant_id, passed)
+                    if task is None:
+                        break
+                    candidate = task.id
+                    result = self._recover_one(session, task)
+            except Exception as exc:
+                if candidate is None:
+                    raise  # no candidate could even be selected: the database is unusable
+                # Isolate the failure (Day 16): this task's transaction was rolled back
+                # (nothing changed, no audit event); skip it and recover the others.
+                passed.add(candidate)
+                failures.append(candidate)
+                logger.warning(
+                    "Recovery of one task failed (%s); rolled back and skipped",
+                    type(exc).__name__,
+                )
+                continue
+            # Counted only after the transaction committed.
+            if result is None:
+                passed.add(candidate)
+            else:
+                recovered.append(result)
+        return RecoveryResult(
+            recovered=tuple(recovered),
+            skipped=len(passed) - len(failures) - len(set(exclude)),
+            failed=len(failures),
+            failed_task_ids=tuple(failures),
+        )
 
     @staticmethod
     def _next_candidate(

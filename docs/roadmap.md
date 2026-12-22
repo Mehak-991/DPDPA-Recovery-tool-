@@ -103,9 +103,19 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
     migration `9b6be5e34db2` ([agents.md](agents.md#agent-health-day-14)).
 
   Still pending:
-  * a deployed scheduler for the maintenance pass;
   * clearing pending reservations of revoked agents;
   * health dashboards and alerting.
+* **Maintenance scheduler (Day 16, done).**
+  * `python -m backend.agent_gateway.maintenance --loop` runs health evaluation and
+    lease recovery periodically as a standalone process, reusing the Day 14 services.
+  * One pass at a time, cluster-wide (PostgreSQL advisory lock); isolated steps and
+    per-task recovery failures; backoff on failures; graceful shutdown; counts-only logs.
+  * `MAINTENANCE_*` settings; no migration and no API change
+    ([agents.md](agents.md#maintenance-scheduler-day-16)).
+
+  Still pending:
+  * deployment manifests (service unit or container) and supervision;
+  * scheduler metrics, a liveness signal and alerting.
 * **Scanner Agent runtime (Day 15, `discover_assets` done).** `python -m agent.runtime`:
   * mTLS client (stdlib, TLS 1.2+, strict verification), check-in and heartbeats;
   * claim, confirmed start and a confirmed lease before execution, with conservative

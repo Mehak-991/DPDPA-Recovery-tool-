@@ -205,9 +205,13 @@ The existing append-only audit protection is unchanged.
   `schemas` and `incremental` parameters listed above. Other task types have no handler
   yet, and an agent never claims a type it has no handler for. Results stay on the
   agent; the task records only `completed` or a safe failure.
-* **No automatic retry worker.** Since Day 14, leases bound how long a
-  vanished agent can hold a task. Recovery runs only when the maintenance pass is
-  scheduled (`python -m backend.agent_gateway.maintenance --once`).
+* **Automatic recovery needs the scheduler process.** Since Day 14, leases bound how
+  long a vanished agent can hold a task. Since Day 16 the maintenance scheduler
+  (`python -m backend.agent_gateway.maintenance --loop`) recovers expired and orphaned
+  tasks every `MAINTENANCE_INTERVAL_SECONDS`, within each task's `max_attempts`
+  ([agents.md](agents.md#maintenance-scheduler-day-16)). It must be deployed as its own
+  process. There is still no automatic retry of tasks that agents report as `failed`;
+  retrying those remains an operator action.
 * **Scan and task lifecycles are linked through `ScanTaskCoordinator` (Day 10,
   [scan-task-coordination.md](scan-task-coordination.md)).** It creates initial tasks and
   cascades cancellation atomically. Completing a scan still doesn't check its tasks, and

@@ -30,7 +30,8 @@ Code:
 * `backend/agent_gateway/assignment.py`: operator assignment;
 * `backend/agent_gateway/health.py`: health rule and health pass (Day 14);
 * `backend/agent_gateway/recovery.py`: lease recovery (Day 14);
-* `backend/agent_gateway/maintenance.py`: the schedulable maintenance pass (Day 14).
+* `backend/agent_gateway/maintenance.py`: the maintenance pass and its CLI (Day 14);
+* `backend/agent_gateway/scheduler.py`: the maintenance scheduler (Day 16).
 
 ## Architecture
 
@@ -352,16 +353,78 @@ Unknown fields give `422`. The agent id comes only from the certificate.
 ## Scheduling the maintenance pass
 
 `backend.agent_gateway.maintenance.run_maintenance_pass(session_factory)` runs one
-health pass, then one recovery pass (up to 100 tasks). It is the integration point for
-any scheduler, and it starts no threads, workers or queues:
+health pass, then one recovery pass (up to 100 tasks):
 
 ```bash
-python -m backend.agent_gateway.maintenance --once      # e.g. every 30-60 s from cron
+python -m backend.agent_gateway.maintenance --once      # one pass (cron, ad hoc)
 ```
 
 Passes may overlap safely (`SKIP LOCKED`) and repeat cheaply (nothing to change means
-nothing is written). The CLI prints counts only. Run it at least as often as the lease
-length divided by a small factor: recovery is only as prompt as the schedule.
+nothing is written). The CLI prints counts only.
+
+## Maintenance scheduler (Day 16)
+
+Since Day 16 the Core can run maintenance continuously as a **standalone process**,
+separate from the API. It needs no Celery, Redis or other infrastructure:
+
+```bash
+python -m backend.agent_gateway.maintenance --loop      # until SIGINT/SIGTERM
+```
+
+The scheduler (`backend/agent_gateway/scheduler.py`) adds **no recovery logic**. Each
+pass calls the existing `AgentHealthService.evaluate()` and
+`LeaseRecoveryService.recover()`. Those keep the retry limits, the parent-scan check
+(tasks of a finished scan are cancelled, not retried), the task state machine and the
+audit events.
+
+| Setting | Default | Meaning |
+| ------- | ------- | ------- |
+| `MAINTENANCE_INTERVAL_SECONDS` | 30 | time between pass starts (5–3600) |
+| `MAINTENANCE_RECOVERY_BATCH_LIMIT` | 100 | tasks per recovery batch (1–1000) |
+| `MAINTENANCE_MAX_BATCHES_PER_PASS` | 10 | full batches drained per pass (1–100) |
+| `MAINTENANCE_MAX_BACKOFF_SECONDS` | 300 | wait cap after failed passes (5–3600, at least the interval) |
+
+Choose an interval well below the lease length (`TASK_LEASE_SECONDS`, 300 s) and the
+health thresholds. Recovery happens at most one interval after a lease expires.
+
+Behaviour:
+
+* **One pass at a time.** In-process, a pass is skipped while another is running.
+  Across processes (replicas), a PostgreSQL session-level advisory lock
+  (`pg_try_advisory_lock`, a fixed key) lets one pass run cluster-wide at a time.
+  * The lock is held on a dedicated connection for the pass and unlocked afterwards.
+    If the connection or process dies, the server releases it.
+  * A process that doesn't get the lock skips that pass.
+  * Correctness never depends on the lock: health and recovery lock rows with
+    `SKIP LOCKED`, and concurrent schedulers are tested to recover each task exactly
+    once.
+* **Steps are isolated.** A failing health step doesn't skip recovery.
+  * Recovery isolates failing tasks: a task whose recovery transaction fails is rolled
+    back (unchanged, no audit event), counted as `failed`, and skipped for the rest of
+    the pass. The other tasks are still recovered, and a later pass retries it.
+  * Full batches are drained up to `MAINTENANCE_MAX_BATCHES_PER_PASS`.
+* **Failures never stop the loop.** Any exception (database unreachable, a bug) is
+  logged by step and exception class. The next pass still runs. Consecutive failed
+  passes double the wait, up to `MAINTENANCE_MAX_BACKOFF_SECONDS`; a successful pass
+  resets it.
+* **Graceful shutdown.** On SIGINT/SIGTERM no new pass or batch starts. A batch in
+  progress finishes the task transaction it is in and its remaining tasks (bounded by
+  the batch limit), then the process exits with code 0. Exit code 2 means invalid
+  settings; the message names the setting, never its value.
+* **Tenant isolation.** A pass covers every tenant. Each task is recovered in its own
+  transaction, with audit events in its own tenant. A valid lease is never touched.
+* **Sanitized logs.** One line per pass with counts only, at INFO when something changed
+  and DEBUG otherwise:
+  * health: evaluated, changed, skipped;
+  * recovery: batches, recovered, released, retry_scheduled, exhausted, cancelled,
+    skipped, failed.
+
+  There are no tenant, task or agent identifiers, names, or exception messages.
+
+Run one scheduler process per environment, or more for availability (the advisory
+lock keeps them from overlapping). Supervise it like any service (systemd, a container
+with a restart policy, a Kubernetes Deployment). `--once` from cron remains an
+alternative.
 
 ## Task status updates
 
@@ -409,9 +472,15 @@ length divided by a small factor: recovery is only as prompt as the schedule.
 * **No agent-to-data-source binding.** Any active agent of a tenant may claim
   unassigned tasks of that tenant, which is the existing assignment model. Use
   reservations to pin work to an agent.
-* **Recovery is only as prompt as its schedule.** Nothing runs the maintenance pass
-  automatically yet. A deployment must schedule
-  `python -m backend.agent_gateway.maintenance --once`; there is no in-process worker.
+* **Recovery is only as prompt as its schedule.** The scheduler (Day 16) must be
+  deployed and supervised as its own process (`--loop`). It is not started by the API.
+  Recovery lags lease expiry by up to one `MAINTENANCE_INTERVAL_SECONDS`.
+* **Scheduler limits.**
+  * The scheduler has no health endpoint, metrics or alerting; watch its logs.
+  * The advisory lock is PostgreSQL-only. Other databases get the in-process lock only
+    (the Core supports PostgreSQL).
+  * A pass blocked on the database waits for the connection and lock timeouts; there is
+    no separate pass deadline.
 * **Pending reservations are not recovered.** A pending task *reserved* for an agent
   that was later revoked stays reserved until an operator reassigns or cancels it (only
   claimed and running tasks hold leases).

@@ -37,7 +37,6 @@ from backend.agent_registry import AgentAuthenticator, AgentPrincipal
 from backend.common.config import Settings
 from backend.orchestrator.errors import (
     InvalidTaskTransitionError,
-    ScanPersistenceError,
     TaskLeaseExpiredError,
     TaskNotFoundError,
     TaskNotOwnedError,
@@ -571,8 +570,9 @@ def test_a_failed_audit_write_rolls_the_recovery_back(
         original(session, task, action, *args)
 
     monkeypatch.setattr(recovery.tasks, "_audit", failing)
-    with pytest.raises(ScanPersistenceError):
-        recovery.recover(tenant_id=org.tenant_id)
+    # Day 16: the failure is isolated (rolled back, counted, skipped), not raised.
+    result = recovery.recover(tenant_id=org.tenant_id)
+    assert (result.recovered, result.failed, result.skipped) == ((), 1, 0)
     after = task_row(factory, task_id)
     assert (after.status, after.assigned_agent_id, after.lease_expires_at, after.attempt_count) == (
         before.status, str(agent_id), before.lease_expires_at, before.attempt_count,
