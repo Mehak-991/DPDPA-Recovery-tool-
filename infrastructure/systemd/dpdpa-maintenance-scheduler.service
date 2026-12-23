@@ -1,0 +1,66 @@
+# DPDPA Core maintenance scheduler (Day 17), for a Linux host next to the Core.
+#
+# Install (see docs/agents.md, "Deployment"):
+#   /opt/dpdpa              checkout with backend/, alembic.ini and `uv sync --frozen --no-dev`
+#   /etc/dpdpa/core.env     0600 root:root  DATABASE_URL and MAINTENANCE_* settings
+# Run `alembic upgrade head` before starting: a database whose schema is not at the
+# code's revision makes the scheduler exit with code 4.
+#
+# Exit codes: 0 stopped, 1 unexpected error and 4 database not ready at start-up (both
+# restarted after RestartSec), 2 configuration error (not restarted).
+# Several hosts may run this unit: a PostgreSQL advisory lock lets one pass run at a time.
+# Health: `sudo -u dpdpa-core /opt/dpdpa/.venv/bin/python -m backend.agent_gateway.maintenance
+# --health-check` with MAINTENANCE_STATUS_FILE=/run/dpdpa-scheduler/status.json
+
+[Unit]
+Description=DPDPA Core maintenance scheduler (agent health and lease recovery)
+Documentation=file:///opt/dpdpa/docs/agents.md
+Wants=network-online.target
+After=network-online.target postgresql.service
+StartLimitIntervalSec=900
+StartLimitBurst=10
+
+[Service]
+Type=exec
+User=dpdpa-core
+Group=dpdpa-core
+WorkingDirectory=/opt/dpdpa
+EnvironmentFile=/etc/dpdpa/core.env
+Environment=MAINTENANCE_STATUS_FILE=%t/dpdpa-scheduler/status.json
+Environment=LOG_FORMAT=json
+Environment=PYTHONDONTWRITEBYTECODE=1
+RuntimeDirectory=dpdpa-scheduler
+RuntimeDirectoryMode=0700
+ExecStart=/opt/dpdpa/.venv/bin/python -m backend.agent_gateway.maintenance --loop
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2
+# SIGTERM stops after the current recovery batch (bounded by the batch limit).
+KillSignal=SIGTERM
+TimeoutStopSec=90
+
+# Hardening: no privileges, read-only system, network for PostgreSQL only.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

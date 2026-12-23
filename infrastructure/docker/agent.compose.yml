@@ -1,0 +1,60 @@
+# Scanner Agent (Day 17), for the CLIENT environment, deployed independently of the Core.
+#
+#   cp infrastructure/docker/agent.env.example infrastructure/docker/agent.env  # then edit
+#   docker compose -f infrastructure/docker/agent.compose.yml up -d --build
+#
+# Nothing secret is stored here. The certificate files are taken from the paths in
+# DPDPA_AGENT_CLIENT_CERT_FILE / _CLIENT_KEY_FILE / _CA_BUNDLE_FILE / _SOURCES_FILE_PATH
+# (set them in your shell or a .env next to this file; keep the files outside the
+# repository). They are bind-mounted read-only; on the host they must be readable by
+# uid 10001 and the key must be mode 0600 or 0400, or the agent refuses to start:
+#   sudo chown 10001:10001 client.key && sudo chmod 0400 client.key
+#
+# Exit codes 2 (configuration) and 3 (rejected by the Core) are not transient. Docker
+# cannot exclude exit codes from a restart policy, so restarts are capped instead.
+
+name: dpdpa-scanner-agent
+
+services:
+  scanner-agent:
+    build:
+      context: ../..
+      dockerfile: infrastructure/docker/agent.Dockerfile
+    image: dpdpa-scanner-agent:local
+    restart: on-failure:5
+    env_file:
+      - path: ./agent.env
+        required: true
+    environment:
+      DPDPA_AGENT_CLIENT_CERT: /run/secrets/client_cert
+      DPDPA_AGENT_CLIENT_KEY: /run/secrets/client_key
+      DPDPA_AGENT_CA_BUNDLE: /run/secrets/ca_bundle
+      DPDPA_AGENT_SOURCES_FILE: /etc/dpdpa/sources.json
+      DPDPA_AGENT_STATUS_FILE: /run/dpdpa/agent-status.json
+      DPDPA_AGENT_LOG_FORMAT: json
+    secrets:
+      - client_cert
+      - client_key
+      - ca_bundle
+    volumes:
+      - type: bind
+        source: ${DPDPA_AGENT_SOURCES_FILE_PATH:?set DPDPA_AGENT_SOURCES_FILE_PATH}
+        target: /etc/dpdpa/sources.json
+        read_only: true
+    read_only: true
+    tmpfs:
+      - /run/dpdpa:mode=0700,uid=10001,gid=10001
+      - /tmp:mode=1777
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # Longer than DPDPA_AGENT_SHUTDOWN_GRACE_SECONDS (default 30), so a running task can
+    # finish and report before Docker sends SIGKILL.
+    stop_grace_period: 60s
+
+secrets:
+  client_cert:
+    file: ${DPDPA_AGENT_CLIENT_CERT_FILE:?set DPDPA_AGENT_CLIENT_CERT_FILE}
+  client_key:
+    file: ${DPDPA_AGENT_CLIENT_KEY_FILE:?set DPDPA_AGENT_CLIENT_KEY_FILE}
+  ca_bundle:
+    file: ${DPDPA_AGENT_CA_BUNDLE_FILE:?set DPDPA_AGENT_CA_BUNDLE_FILE}

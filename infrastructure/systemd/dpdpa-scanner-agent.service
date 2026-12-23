@@ -1,0 +1,82 @@
+# DPDPA Scanner Agent (Day 17), for a Linux host in the CLIENT environment.
+#
+# Install (see docs/agents.md, "Deployment"):
+#   /opt/dpdpa                 checkout with agent/ and `uv sync --frozen --no-dev`
+#   /etc/dpdpa/agent.env       0600 root:root  DPDPA_AGENT_CORE_URL, tuning, DPDPA_SRC_*
+#   /etc/dpdpa/agent/          0700 root:root  client.crt, client.key (0600), ca.pem,
+#                                              sources.json (no secrets)
+# The key reaches the service through systemd credentials (LoadCredential=): systemd
+# copies it to a private, read-only directory owned by the service user; the service
+# never reads /etc/dpdpa/agent directly. Requires systemd 250 or later.
+#
+# Exit codes: 0 stopped, 1 unexpected error (restarted), 2 configuration error and
+# 3 rejected by the Core (not restarted: fix the configuration or re-register).
+# Health: `sudo -u dpdpa-agent /opt/dpdpa/.venv/bin/python -m agent.runtime --health-check`
+# with DPDPA_AGENT_STATUS_FILE=/run/dpdpa-agent/status.json
+
+[Unit]
+Description=DPDPA Scanner Agent
+Documentation=file:///opt/dpdpa/docs/agents.md
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=exec
+User=dpdpa-agent
+Group=dpdpa-agent
+WorkingDirectory=/opt/dpdpa
+# Settings first; the file paths below are set by this unit, so do not set
+# DPDPA_AGENT_CLIENT_CERT/_KEY/_CA_BUNDLE/_SOURCES_FILE/_STATUS_FILE in agent.env.
+EnvironmentFile=/etc/dpdpa/agent.env
+LoadCredential=client.crt:/etc/dpdpa/agent/client.crt
+LoadCredential=client.key:/etc/dpdpa/agent/client.key
+LoadCredential=ca.pem:/etc/dpdpa/agent/ca.pem
+LoadCredential=sources.json:/etc/dpdpa/agent/sources.json
+Environment=DPDPA_AGENT_CLIENT_CERT=%d/client.crt
+Environment=DPDPA_AGENT_CLIENT_KEY=%d/client.key
+Environment=DPDPA_AGENT_CA_BUNDLE=%d/ca.pem
+Environment=DPDPA_AGENT_SOURCES_FILE=%d/sources.json
+Environment=DPDPA_AGENT_STATUS_FILE=%t/dpdpa-agent/status.json
+Environment=DPDPA_AGENT_LOG_FORMAT=json
+Environment=PYTHONDONTWRITEBYTECODE=1
+RuntimeDirectory=dpdpa-agent
+RuntimeDirectoryMode=0700
+ExecStart=/opt/dpdpa/.venv/bin/python -m agent.runtime
+Restart=on-failure
+RestartSec=15
+RestartPreventExitStatus=2 3
+# SIGTERM starts a graceful stop: a running task gets DPDPA_AGENT_SHUTDOWN_GRACE_SECONDS
+# (default 30) to finish and report. Allow that before SIGKILL.
+KillSignal=SIGTERM
+TimeoutStopSec=60
+
+# Hardening: outbound network only, no privileges, read-only system.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+# If DPDPA_AGENT_STATE_DIR is used (S3 snapshots), allow writing to it, e.g.:
+# StateDirectory=dpdpa-agent
+# Environment=DPDPA_AGENT_STATE_DIR=%S/dpdpa-agent
+
+[Install]
+WantedBy=multi-user.target

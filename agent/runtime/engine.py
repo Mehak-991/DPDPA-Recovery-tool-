@@ -19,6 +19,9 @@ report, after which it is abandoned unreported (its lease lapses and Day 14 reco
 returns it to the pool). A 401 from the Core stops the runtime at once.
 
 Logs contain task ids, outcomes, categories and counts only.
+
+An optional :class:`RuntimeObserver` (Day 17: the status file) is told about check-ins,
+heartbeats, loop iterations and state changes. Observer errors never affect the runtime.
 """
 
 import logging
@@ -27,7 +30,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Final
+from typing import Any, Final, Protocol
 
 from agent.runtime.core_client import (
     AgentUnauthorized,
@@ -68,6 +71,20 @@ class RunResult(StrEnum):
     STOPPED = "stopped"
 
 
+class RuntimeObserver(Protocol):
+    """Receives runtime events (counts and states only; never task data)."""
+
+    def state(self, name: str) -> None: ...
+
+    def checked_in(self, heartbeat_interval_seconds: float) -> None: ...
+
+    def check_in_failed(self) -> None: ...
+
+    def heartbeat(self, ok: bool) -> None: ...
+
+    def cycle(self, result: "RunResult") -> None: ...
+
+
 @dataclass
 class _Holder:
     outcome: TaskOutcome | None = None
@@ -86,8 +103,10 @@ class AgentRuntime:
         shutdown_grace_seconds: float = 30.0,
         report_retry_seconds: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
+        observer: RuntimeObserver | None = None,
     ) -> None:
         self._client = client
+        self._observer = observer
         self._handlers = handlers
         self._lease_seconds = lease_seconds
         self._lease_renew = lease_renew_seconds
@@ -104,6 +123,14 @@ class AgentRuntime:
     def __repr__(self) -> str:
         return "AgentRuntime()"
 
+    def _notify(self, event: str, *args: Any) -> None:
+        if self._observer is None:
+            return
+        try:
+            getattr(self._observer, event)(*args)
+        except Exception as exc:  # observability must never stop the agent
+            logger.debug("Runtime observer failed (%s)", type(exc).__name__)
+
     # ------------------------------------------------------------------ control
 
     @property
@@ -115,6 +142,7 @@ class AgentRuntime:
             self._stop_requested_at = self._clock()
             self._stopping.set()
             logger.info("Shutdown requested")
+            self._notify("state", "stopping")
 
     def _unauthorized_stop(self) -> RunResult:
         if not self._unauthorized:
@@ -280,13 +308,18 @@ class AgentRuntime:
         stopping or unauthorized."""
         while not self.stopping:
             try:
-                return self._client.check_in().heartbeat_interval_seconds
+                interval = self._client.check_in().heartbeat_interval_seconds
             except AgentUnauthorized:
                 self._unauthorized_stop()
                 return None
             except CoreError:
                 logger.info("Check-in failed: Core unavailable; retrying")
+                self._notify("check_in_failed")
                 self._stopping.wait(self._poll)
+                continue
+            logger.info("Checked in with the Core")
+            self._notify("checked_in", float(interval))
+            return interval
         return None
 
     def _heartbeat_loop(self, interval: float) -> None:
@@ -298,6 +331,9 @@ class AgentRuntime:
                 return
             except CoreError:
                 logger.info("Heartbeat failed: Core unavailable")
+                self._notify("heartbeat", False)
+            else:
+                self._notify("heartbeat", True)
 
     def run_forever(
         self, *, max_tasks: int | None = None, stop_when_idle: bool = False
@@ -307,7 +343,9 @@ class AgentRuntime:
         or the Core cannot be reached."""
         interval = self.check_in()
         if interval is None:
-            return RunResult.UNAUTHORIZED if self._unauthorized else RunResult.STOPPED
+            return self._finished(
+                RunResult.UNAUTHORIZED if self._unauthorized else RunResult.STOPPED
+            )
         heartbeat = threading.Thread(
             target=self._heartbeat_loop, args=(max(1, interval),), name="heartbeat", daemon=True
         )
@@ -317,6 +355,7 @@ class AgentRuntime:
         try:
             while not self.stopping:
                 result = self.run_once()
+                self._notify("cycle", result)
                 if result not in (RunResult.IDLE, RunResult.CORE_UNAVAILABLE, RunResult.STOPPED):
                     handled += 1
                 if max_tasks is not None and handled >= max_tasks:
@@ -328,4 +367,8 @@ class AgentRuntime:
         finally:
             self._stopping.set()
             heartbeat.join(timeout=5)
-        return RunResult.UNAUTHORIZED if self._unauthorized else result
+        return self._finished(RunResult.UNAUTHORIZED if self._unauthorized else result)
+
+    def _finished(self, result: RunResult) -> RunResult:
+        self._notify("state", "unauthorized" if result is RunResult.UNAUTHORIZED else "stopped")
+        return result

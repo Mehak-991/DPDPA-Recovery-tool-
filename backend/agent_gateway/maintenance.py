@@ -6,8 +6,22 @@ Kubernetes CronJob). Since Day 16 the CLI can also run the periodic scheduler
 concurrently (row locks with ``SKIP LOCKED``) and safe to repeat (unchanged agents and
 healthy tasks cost no write).
 
-    python -m backend.agent_gateway.maintenance --once   # one pass, counts on stdout
-    python -m backend.agent_gateway.maintenance --loop   # scheduler until SIGINT/SIGTERM
+    python -m backend.agent_gateway.maintenance --once          # one pass, counts on stdout
+    python -m backend.agent_gateway.maintenance --loop          # scheduler until SIGINT/SIGTERM
+    python -m backend.agent_gateway.maintenance --health-check  # status file check (Day 17)
+
+Since Day 17, ``--loop`` first checks the database (:mod:`backend.agent_gateway.preflight`),
+logs as text or JSON (``LOG_FORMAT``) and keeps a status file
+(``MAINTENANCE_STATUS_FILE``, :mod:`backend.agent_gateway.scheduler_status`).
+
+Exit codes (a supervisor should not restart on 2; see ``infrastructure/``):
+
+* 0: stopped normally, or the pass finished;
+* 1: unexpected error (logged by exception class only), or ``--health-check`` unhealthy;
+* 2: configuration error (invalid settings, no ``DATABASE_URL``, not PostgreSQL), or
+  ``--once`` could not reach the database;
+* 4: ``--loop`` start-up: the database stayed unreachable for
+  ``MAINTENANCE_STARTUP_TIMEOUT_SECONDS``, or its schema is not at the code's revision.
 
 Output and logs carry counts only: no identifiers, names or exception messages.
 """
@@ -20,16 +34,30 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from types import FrameType
 
 from pydantic import ValidationError
 from sqlalchemy.orm import Session
 
 from backend.agent_gateway.health import HealthPassResult
+from backend.agent_gateway.preflight import DatabaseNotReady, wait_for_database
 from backend.agent_gateway.recovery import DEFAULT_BATCH_LIMIT, RecoveryResult
-from backend.agent_gateway.scheduler import MaintenanceScheduler, build_services
+from backend.agent_gateway.scheduler import MaintenanceScheduler, build_services, engine_of
+from backend.agent_gateway.scheduler_status import SERVICE, SchedulerStatus, health_check
 from backend.common.config import Settings, get_settings
+from backend.common.observability import configure_logging
 from backend.orchestrator.errors import ScanPersistenceError
+
+logger = logging.getLogger(__name__)
+
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_CONFIG = 2
+EXIT_DATABASE_NOT_READY = 4
+
+DatabaseCheck = Callable[[Callable[[float], bool]], bool]
+"""Start-up database check: gets a stop-aware ``sleep``; ``False`` means stop requested."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,9 +91,22 @@ def _settings() -> Settings | None:
         return None
 
 
-def run_scheduler(session_factory: Callable[[], Session], settings: Settings) -> int:
-    """Run the scheduler in the foreground until SIGINT/SIGTERM (graceful stop)."""
-    scheduler = MaintenanceScheduler(session_factory, settings=settings)
+def run_scheduler(
+    session_factory: Callable[[], Session],
+    settings: Settings,
+    *,
+    check_database: DatabaseCheck | None = None,
+) -> int:
+    """Check the database, then run the scheduler in the foreground until SIGINT/SIGTERM
+    (graceful stop). Returns the process exit code."""
+    status = None
+    if settings.maintenance_status_file is not None:
+        status = SchedulerStatus(
+            settings.maintenance_status_file,
+            interval_seconds=settings.maintenance_interval_seconds,
+            startup_timeout_seconds=settings.maintenance_startup_timeout_seconds,
+        )
+    scheduler = MaintenanceScheduler(session_factory, settings=settings, observer=status)
 
     def stop(signum: int, frame: FrameType | None) -> None:
         scheduler.request_stop()
@@ -73,8 +114,41 @@ def run_scheduler(session_factory: Callable[[], Session], settings: Settings) ->
     signal.signal(signal.SIGINT, stop)
     if hasattr(signal, "SIGTERM"):
         signal.signal(signal.SIGTERM, stop)
+
+    if check_database is None:
+        engine = engine_of(session_factory)
+
+        def check_database(sleep: Callable[[float], bool]) -> bool:
+            return wait_for_database(
+                engine(),
+                timeout_seconds=settings.maintenance_startup_timeout_seconds,
+                sleep=sleep,
+            )
+
+    try:
+        ready = check_database(lambda seconds: scheduler.sleep(seconds))
+    except DatabaseNotReady as exc:
+        logger.error("Maintenance scheduler cannot start: database %s", exc.reason)
+        if status is not None:
+            status.startup_failed(exc.reason)
+        return EXIT_CONFIG if exc.reason == "not_postgresql" else EXIT_DATABASE_NOT_READY
+    if not ready:
+        logger.info("Maintenance scheduler stopped during start-up")
+        if status is not None:
+            status.state("stopped")
+        return EXIT_OK
     scheduler.run_forever()
-    return 0
+    return EXIT_OK
+
+
+def _health(settings: Settings, max_age: float | None) -> int:
+    path: Path | None = settings.maintenance_status_file
+    if path is None:
+        print("unhealthy: MAINTENANCE_STATUS_FILE is not set")
+        return EXIT_ERROR
+    healthy, reason = health_check(path, max_age=max_age)
+    print(f"{'healthy' if healthy else 'unhealthy'}: {reason}")
+    return EXIT_OK if healthy else EXIT_ERROR
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -86,32 +160,53 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode.add_argument(
         "--loop", action="store_true", help="run the scheduler until SIGINT/SIGTERM (Day 16)"
     )
+    mode.add_argument(
+        "--health-check",
+        action="store_true",
+        help="exit 0 if the status file shows a live, healthy scheduler, else 1 (Day 17)",
+    )
     parser.add_argument("--limit", type=int, default=DEFAULT_BATCH_LIMIT, help="--once only")
+    parser.add_argument(
+        "--max-age",
+        type=float,
+        default=None,
+        help="--health-check: maximum status age in seconds (default: the scheduler's own)",
+    )
     args = parser.parse_args(argv)
     settings = _settings()
     if settings is None:
-        return 2
-    from backend.store.database import get_session_factory  # needs DATABASE_URL
+        return EXIT_ERROR if args.health_check else EXIT_CONFIG
+    if args.health_check:
+        return _health(settings, args.max_age)
+    from backend.store.database import (  # needs DATABASE_URL
+        DatabaseNotConfiguredError,
+        get_session_factory,
+    )
 
-    if args.loop:
-        logging.basicConfig(
-            level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s"
-        )
-        return run_scheduler(get_session_factory(), settings)
     try:
-        result = run_maintenance_pass(
-            get_session_factory(), settings=settings, recovery_limit=args.limit
-        )
+        session_factory = get_session_factory()
+    except DatabaseNotConfiguredError:
+        print("configuration error: DATABASE_URL is not set")
+        return EXIT_CONFIG
+    if args.loop:
+        configure_logging(settings.log_format, service=SERVICE, level=settings.log_level)
+        try:
+            return run_scheduler(session_factory, settings)
+        except Exception as exc:  # never print a traceback: it can carry local values
+            logger.error("Maintenance scheduler failed unexpectedly (%s)", type(exc).__name__)
+            return EXIT_ERROR
+    try:
+        result = run_maintenance_pass(session_factory, settings=settings, recovery_limit=args.limit)
     except ScanPersistenceError:
         print("maintenance pass failed: database unavailable; nothing was committed")
-        return 2
+        return EXIT_CONFIG
     print(
         f"health: evaluated={result.health.evaluated} changed={result.health.changed} "
         f"skipped={result.health.skipped_locked}; "
         f"recovery: recovered={len(result.recovery.recovered)} "
         f"skipped={result.recovery.skipped} failed={result.recovery.failed}"
     )
-    return 0
+    return EXIT_OK
 
 
 if __name__ == "__main__":  # pragma: no cover

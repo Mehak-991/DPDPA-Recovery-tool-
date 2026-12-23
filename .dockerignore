@@ -1,0 +1,23 @@
+# Allow-list build context for infrastructure/docker/*.Dockerfile (Day 17).
+# Everything is excluded except the files the images need. Secrets, certificates,
+# keys, .env files, tests, the console and local scan output never reach an image.
+*
+
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!agent/
+!backend/
+
+# Never, even inside the allowed directories.
+**/__pycache__
+**/*.py[cod]
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.crt
+**/*.p12
+**/*.pfx
+**/*.local.json
+**/scan_output

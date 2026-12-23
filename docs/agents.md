@@ -1,4 +1,4 @@
-# Scanner Agent communication (Day 13), health and task leases (Day 14), runtime (Day 15)
+# Scanner Agent communication (Day 13), health and task leases (Day 14), runtime (Day 15), deployment (Day 17)
 
 Registered Scanner Agents talk to the Central Discovery Core through a small HTTP API
 under `/api/v1/agent`. An agent can:
@@ -19,6 +19,10 @@ Since Day 15 the **Scanner Agent runtime** (`agent/runtime/`) uses this API to e
 `discover_assets` tasks against PostgreSQL, MySQL and S3. See
 [Scanner Agent runtime](#scanner-agent-runtime-day-15).
 
+Since Day 17 the Scanner Agent and the maintenance scheduler have container images,
+compose services, systemd units, start-up checks, a status file with `--health-check`,
+and JSON logs. See [Deployment and operations](#deployment-and-operations-day-17).
+
 **Not included (later stages):** other task types (metadata extraction, sampling,
 classification), PII classification in the runtime, result ingestion, Celery/Redis
 dispatch, push notifications to agents, monitoring dashboards and an agent installer.
@@ -31,7 +35,15 @@ Code:
 * `backend/agent_gateway/health.py`: health rule and health pass (Day 14);
 * `backend/agent_gateway/recovery.py`: lease recovery (Day 14);
 * `backend/agent_gateway/maintenance.py`: the maintenance pass and its CLI (Day 14);
-* `backend/agent_gateway/scheduler.py`: the maintenance scheduler (Day 16).
+* `backend/agent_gateway/scheduler.py`: the maintenance scheduler (Day 16);
+* `backend/agent_gateway/preflight.py`, `scheduler_status.py`: the scheduler's start-up
+  database check and status file (Day 17);
+* `backend/common/observability.py`, `agent/runtime/observability.py`: safe logs, status
+  file and health check (identical copies, Day 17);
+* `agent/runtime/status.py`, `certificates.py`: the agent's status file and certificate
+  check (Day 17);
+* `infrastructure/docker/`, `infrastructure/systemd/`, `.dockerignore`: images, compose
+  and service units (Day 17).
 
 ## Architecture
 
@@ -422,9 +434,10 @@ Behaviour:
   There are no tenant, task or agent identifiers, names, or exception messages.
 
 Run one scheduler process per environment, or more for availability (the advisory
-lock keeps them from overlapping). Supervise it like any service (systemd, a container
-with a restart policy, a Kubernetes Deployment). `--once` from cron remains an
-alternative.
+lock keeps them from overlapping). Supervise it like any service. Day 17 provides a
+container image, a compose service and a systemd unit (see
+[Deployment and operations](#deployment-and-operations-day-17)). `--once` from cron
+remains an alternative.
 
 ## Task status updates
 
@@ -476,9 +489,10 @@ alternative.
   deployed and supervised as its own process (`--loop`). It is not started by the API.
   Recovery lags lease expiry by up to one `MAINTENANCE_INTERVAL_SECONDS`.
 * **Scheduler limits.**
-  * The scheduler has no health endpoint, metrics or alerting; watch its logs.
-  * The advisory lock is PostgreSQL-only. Other databases get the in-process lock only
-    (the Core supports PostgreSQL).
+  * Health is a status file plus `--health-check` (Day 17). There are no metrics, no
+    alerting and no dashboard.
+  * The advisory lock is PostgreSQL-only. Since Day 17, `--loop` refuses to start on any
+    other database (exit 2).
   * A pass blocked on the database waits for the connection and lock timeouts; there is
     no separate pass deadline.
 * **Pending reservations are not recovered.** A pending task *reserved* for an agent
@@ -687,9 +701,10 @@ uv run python -m agent.runtime          # until SIGINT/SIGTERM
 uv run python -m agent.runtime --once   # one claim attempt, then exit (cron, testing)
 ```
 
-Exit codes: `0` normal, `2` configuration error, `3` rejected by the Core (401). On
-SIGINT/SIGTERM no new task is claimed. A running task gets the grace period; after
-that it is abandoned and recovery takes it back.
+Exit codes: `0` normal, `1` unexpected error, `2` configuration error, `3` rejected by
+the Core (401). On SIGINT/SIGTERM no new task is claimed. A running task gets the grace
+period; after that it is abandoned and recovery takes it back. For packaged deployment
+(Docker, systemd) see [Deployment and operations](#deployment-and-operations-day-17).
 
 ### Tests
 
@@ -719,7 +734,289 @@ that it is abandoned and recovery takes it back.
   belongs with result ingestion, so a failed task cannot advance the baseline.
 * **No live S3 test.** S3 discovery is tested with the botocore Stubber; the repo has no
   MinIO or AWS test account.
-* **No agent installer or service unit.** Packaging and process supervision (systemd,
-  Windows service) are deployment work.
+* **No agent installer.** Day 17 adds a container image and a systemd unit; there is no
+  installer, package or Windows service.
 * **An abandoned worker thread** finishes its current connector call (bounded by the
   timeouts) before it notices cancellation. Its result is discarded.
+
+## Deployment and operations (Day 17)
+
+The Scanner Agent and the maintenance scheduler are deployed **independently**:
+
+| Service | Runs in | Image | Compose | systemd unit |
+| --- | --- | --- | --- | --- |
+| Scanner Agent | the client environment | `infrastructure/docker/agent.Dockerfile` (only `agent/`) | `infrastructure/docker/agent.compose.yml` | `infrastructure/systemd/dpdpa-scanner-agent.service` |
+| Maintenance scheduler | next to the Core | `infrastructure/docker/core.Dockerfile` (`backend/`, migrations; no agent code) | `maintenance-scheduler` in `docker-compose.yml`, profile `core-services` | `infrastructure/systemd/dpdpa-maintenance-scheduler.service` |
+
+The Core image's default command is the scheduler. The same image also runs
+`alembic upgrade head` and the API. The API and its mTLS proxy are not packaged here.
+No new service was added to the default compose run: `docker compose up` still starts
+only `postgres` and `redis`.
+
+### Images
+
+* Multi-stage builds with `uv sync --frozen --no-dev` (the locked dependencies only).
+* Non-root users: the agent runs as uid/gid 10001, the Core as 10002.
+* `PYTHONPATH=/opt/dpdpa`, so the code imports from any working directory.
+* `.dockerignore` is an allow-list: `pyproject.toml`, `uv.lock`, `alembic.ini`, `agent/`
+  and `backend/` only. `.env*`, `*.pem`, `*.key`, `*.crt`, `*.local.json`, tests and the
+  console never enter the build context.
+* No secret is baked in. Certificates, keys, `DATABASE_URL` and source passwords are
+  supplied at run time.
+* The agent image has a `HEALTHCHECK` (`--health-check`). The Core image leaves health
+  checks to the service definition, because it also runs the API and migrations.
+
+### Deploying the Scanner Agent
+
+**Docker** (in the client environment):
+
+```bash
+cp infrastructure/docker/agent.env.example infrastructure/docker/agent.env   # git-ignored
+# edit: DPDPA_AGENT_CORE_URL, optional tuning, DPDPA_SRC_* passwords from your secret store
+export DPDPA_AGENT_CLIENT_CERT_FILE=/secure/agent/client.crt
+export DPDPA_AGENT_CLIENT_KEY_FILE=/secure/agent/client.key
+export DPDPA_AGENT_CA_BUNDLE_FILE=/secure/agent/core-ca.pem
+export DPDPA_AGENT_SOURCES_FILE_PATH=/secure/agent/sources.json
+sudo chown 10001:10001 /secure/agent/client.key && sudo chmod 0400 /secure/agent/client.key
+docker compose -f infrastructure/docker/agent.compose.yml up -d --build
+docker compose -f infrastructure/docker/agent.compose.yml ps    # health: healthy
+```
+
+* The key, certificate and CA are mounted as compose secrets (read-only, under
+  `/run/secrets`); the sources file is a read-only bind mount.
+* The container has a read-only root filesystem, all capabilities dropped,
+  `no-new-privileges`, no published ports (outbound only), and a 0700 tmpfs for the
+  status file.
+* `stop_grace_period: 60s` is longer than the default 30 s shutdown grace, so a running
+  task can finish and report.
+* Docker cannot exempt exit codes from a restart policy, so restarts are capped
+  (`on-failure:5`). Exit codes 2 and 3 need an operator.
+
+**systemd** (Linux host, systemd 250 or later):
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin dpdpa-agent
+sudo install -d -m 0755 /opt/dpdpa && sudo cp -r agent pyproject.toml uv.lock /opt/dpdpa/
+(cd /opt/dpdpa && sudo uv sync --frozen --no-dev)
+sudo install -d -m 0700 /etc/dpdpa/agent
+sudo install -m 0600 client.crt client.key core-ca.pem sources.json /etc/dpdpa/agent/
+sudo mv /etc/dpdpa/agent/core-ca.pem /etc/dpdpa/agent/ca.pem
+sudo install -m 0600 agent.env /etc/dpdpa/agent.env   # CORE_URL, tuning, DPDPA_SRC_*
+sudo cp infrastructure/systemd/dpdpa-scanner-agent.service /etc/systemd/system/
+sudo systemctl daemon-reload && sudo systemctl enable --now dpdpa-scanner-agent
+```
+
+* The files reach the service through `LoadCredential=`. systemd copies them into a
+  private, per-service credentials directory; the service user cannot read
+  `/etc/dpdpa/agent` itself.
+* `RestartPreventExitStatus=2 3`: configuration errors and Core rejection are not
+  retried. `TimeoutStopSec=60` covers the shutdown grace.
+* Hardening: `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`,
+  `NoNewPrivileges`, an empty capability set, `RestrictAddressFamilies`,
+  `SystemCallFilter=@system-service` and `UMask=0077`.
+
+### Deploying the maintenance scheduler
+
+**Docker** (development and single-host setups):
+
+```bash
+docker compose --profile core-services run --rm maintenance-scheduler alembic upgrade head
+docker compose --profile core-services up -d --build maintenance-scheduler
+```
+
+The service builds `DATABASE_URL` from the same `POSTGRES_*` variables as the
+`postgres` service. It has a read-only root filesystem, drops capabilities, publishes
+no ports, and uses `--health-check` as its health check. URL-encode the password if it
+contains reserved characters.
+
+**systemd**: create a `dpdpa-core` user, install `backend/`, `alembic.ini`,
+`pyproject.toml` and `uv.lock` in `/opt/dpdpa`, run `uv sync --frozen --no-dev`, and put
+`DATABASE_URL` and any `MAINTENANCE_*` settings in `/etc/dpdpa/core.env` (mode 0600).
+Run `alembic upgrade head`, then install and enable
+`infrastructure/systemd/dpdpa-maintenance-scheduler.service`.
+
+Several scheduler instances (hosts, replicas) may run at once. The advisory lock lets
+one pass run at a time; the others skip that pass (`role: standby`).
+
+### Start-up checks
+
+**Scanner Agent** (`agent.runtime.bootstrap.startup_checks`). Each failure exits with
+code 2, and the message names the setting, never its value:
+
+* the required settings are valid (https Core URL without credentials, bounded
+  numbers, `LOG_FORMAT`);
+* the certificate, key, CA bundle and sources file exist, and the status file's
+  directory exists;
+* POSIX file permissions:
+  * the key is not accessible by group or others (0600 or 0400);
+  * the certificate, CA bundle and sources file are not writable by group or others;
+  * inside systemd's `$CREDENTIALS_DIRECTORY`, only access by others is checked
+    (systemd grants the service user access through an ACL, which shows as group bits);
+  * Windows has no mode bits; restrict those files with ACLs instead;
+* the client certificate is currently valid; an expired or not-yet-valid certificate is
+  refused, and one expiring within 30 days logs a warning with the number of days only;
+* the CA bundle, certificate and key load into the TLS context (TLS 1.2+, hostname
+  verification, `CERT_REQUIRED`). There is no insecure fallback.
+
+**Maintenance scheduler** (`--loop`, `backend/agent_gateway/preflight.py`):
+
+* settings are valid and `DATABASE_URL` is set; otherwise exit 2;
+* the database is PostgreSQL; otherwise exit 2, because without the advisory lock
+  passes could overlap;
+* the database is reachable. Retries back off (1, 2, 4 … 10 s) until
+  `MAINTENANCE_STARTUP_TIMEOUT_SECONDS` (default 60); then exit 4;
+* the schema is at the code's Alembic head; otherwise exit 4 at once (run the
+  migrations);
+* SIGINT/SIGTERM during the wait stops cleanly (exit 0).
+
+After start-up, database outages no longer stop the scheduler: passes fail, back off
+and resume (Day 16).
+
+### Exit codes
+
+| Code | Scanner Agent | Maintenance scheduler | Restart? |
+| --- | --- | --- | --- |
+| 0 | stopped (signal, or `--once` done) | stopped (signal) | no |
+| 1 | unexpected error (class name logged) | unexpected error (class name logged) | yes |
+| 2 | configuration error | configuration error, or not PostgreSQL | no |
+| 3 | rejected by the Core (unknown, inactive, revoked) | n/a | no |
+| 4 | n/a | database unreachable or not migrated at start-up | yes, after a delay |
+
+`--health-check` exits 0 (healthy) or 1 (unhealthy), the Docker convention.
+
+### Status file and health check
+
+Each service rewrites a small JSON status file on every event. The write is atomic
+(temporary file, fsync, rename) and the file has mode 0600. A failed write is logged once
+and never stops the service. `--health-check` reads only this file: it needs no
+certificates, no database and no network.
+
+```bash
+python -m agent.runtime --health-check                       # DPDPA_AGENT_STATUS_FILE
+python -m backend.agent_gateway.maintenance --health-check   # MAINTENANCE_STATUS_FILE
+# healthy: state running, updated 4s ago                     -> exit 0
+# unhealthy: stale: last update 400s ago (limit 212s), ...   -> exit 1
+```
+
+A status is **healthy** when:
+* it was updated within its own `stale_after_seconds` (or `--max-age`);
+* its state is not `stopped`, `failed` or `unauthorized`;
+* for the agent, the client certificate has not expired.
+
+`stale_after_seconds` is written by the service itself:
+* **Agent:** `3 × max(poll, heartbeat interval) + 2 × request timeout + 30`. The
+  heartbeat thread keeps the file fresh while a long task runs.
+* **Scheduler:** the next wait plus 120 s. It is rewritten after every pass, so the
+  health check follows the backoff; a pass hung for longer counts as stale.
+
+Fields (timestamps are UTC, ISO 8601):
+
+* **Both:** `service`, `pid`, `started_at`, `updated_at`, `state`, `stale_after_seconds`.
+* **Agent:**
+  * `last_check_in_at`, `last_heartbeat_at`: the last successful check-in and heartbeat;
+  * `consecutive_core_failures`;
+  * `last_cycle_at`;
+  * `tasks_completed`, `tasks_failed`, `tasks_released`, `tasks_abandoned`,
+    `tasks_unreported`;
+  * `last_task_result`, `last_task_at`;
+  * `client_cert_not_after`.
+* **Scheduler:**
+  * `role` (`active`, `standby`, `unknown`);
+  * `last_pass_at`, `last_success_at`;
+  * `consecutive_failures`;
+  * `last_error` (`step:ExceptionClass` or `startup:<reason>`);
+  * `passes_run`, `passes_skipped`, `tasks_recovered`, `recovery_failed`,
+    `last_recovered`.
+
+The status file holds **no** tenant, task, agent or source identifiers, hostnames, URLs,
+names or messages.
+
+A Core outage is not a liveness failure. The agent stays healthy, keeps retrying and
+reports the outage in `consecutive_core_failures`, because restarting it would not help.
+Alert on that counter, or on the scheduler's `consecutive_failures` and
+`last_success_at`.
+
+### Logs
+
+`DPDPA_AGENT_LOG_FORMAT` / `LOG_FORMAT`: `text` (default) or `json`. The images and units
+set `json`.
+* Each JSON line has `ts`, `level`, `logger`, `service`, `message` and, for exceptions,
+  `exc_type`.
+* Both formats drop tracebacks and stack traces, which can carry local values, and keep
+  only the exception class.
+* Messages were already sanitized (Days 13 to 16): counts, states, step names and,
+  for the agent, task ids. They never include credentials, tokens, connection strings,
+  source hosts or personal data.
+
+### Restart behaviour
+
+* **Scheduler.** A killed scheduler cannot block its successor: the advisory lock is a
+  session lock, which the server releases when the connection drops. A restarted or
+  standby instance never runs a pass while another holds the lock. Recovery is
+  idempotent (Day 14), so a pass interrupted mid-way is completed by the next one.
+* **Agent.** A restarted agent keeps its certificate identity. The task it was running
+  is not handed out again while that task's lease is valid. After the lease expires,
+  the scheduler returns the task to the pool and the agent (or another) runs it once.
+  The outcome of work abandoned by a crash is never reported.
+
+### Tests
+
+* `tests/unit/test_service_observability.py`: both observability copies are identical;
+  JSON and text logs drop tracebacks; the status file is atomic and 0600; health-check
+  outcomes and damaged files.
+* `tests/unit/test_agent_deployment.py`: agent settings, file permissions (including
+  systemd credentials), certificate validity, the status file through the real
+  runtime, `--health-check`, CLI exit codes, graceful stop on a signal, and an
+  invalid-configuration process run.
+* `tests/unit/test_scheduler_deployment.py`: start-up database check (retries, deadline,
+  schema, stop), scheduler status, `run_scheduler` exit codes and the CLI.
+* `tests/unit/test_deployment_config.py`: static checks of the Dockerfiles,
+  `.dockerignore`, both compose files and the systemd units, plus scans for secrets and
+  insecure TLS options.
+* `tests/integration/test_service_deployment_postgres.py`: real scheduler processes
+  against PostgreSQL:
+  * exit 4 when the database is unreachable;
+  * a standby that never runs while another process holds the lock, then takes over
+    after that process is killed;
+  * a hard-killed scheduler that does not block its restart;
+  * a restarted agent that does not re-run a task it held.
+
+### What was verified, and what was not
+
+Verified locally, on Docker Desktop (Windows) with PostgreSQL 18:
+* both images build;
+* they run as non-root and contain no keys, `.env` files or tests;
+* in the agent container:
+  * a 0644 key and a group-writable CA bundle exit 2;
+  * a near-expiry certificate warns;
+  * with the Core unreachable, the agent runs, `--health-check` reports healthy, and
+    SIGTERM exits 0;
+* the scheduler container:
+  * ran against the throwaway test database with a read-only root filesystem and no
+    capabilities;
+  * `alembic current` shows the head revision;
+  * `--health-check` reports healthy, and `docker stop` exits 0;
+* both compose files pass `docker compose config`.
+
+**Not verified:**
+* a real production deployment;
+* the systemd units on a Linux host (they are statically checked by tests only);
+* the agent against a real Core behind the mTLS proxy;
+* the compose `secrets` file-ownership behaviour on a Linux Docker host.
+
+### Deployment dependencies and limitations
+
+* **mTLS proxy and agent CA** (see [mTLS infrastructure requirements](#mtls-infrastructure-requirements)),
+  and the Core API deployment itself, are not packaged here.
+* **Secret delivery:**
+  * `DATABASE_URL` and `DPDPA_SRC_*` come from the environment (a 0600 env file, or
+    your orchestrator's secret store);
+  * there is no vault integration (see [Source material](#source-material-credentials));
+  * in the compose setup `DATABASE_URL` is an environment variable, which
+    `docker inspect` shows to anyone with Docker access.
+* **Monitoring** is the status file only: no metrics endpoint, alerting or dashboards.
+  Docker marks an unhealthy container but does not restart it on its own.
+* **Base images** are pinned by tag (`python:3.12-slim-bookworm`, `uv:0.13.12`), not by
+  digest. Pin digests and scan images in your registry before production use.
+* **Windows:** there is no Windows service wrapper, and the file-mode checks do not
+  apply there.

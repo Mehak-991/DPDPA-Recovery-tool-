@@ -1,5 +1,12 @@
-"""Assemble a runtime from configuration: transport, client, credentials, handlers."""
+"""Assemble a runtime from configuration: transport, client, credentials, handlers.
 
+:func:`startup_checks` (Day 17) runs before anything else: the configured files exist,
+have safe permissions (POSIX) and the client certificate is currently valid.
+"""
+
+from datetime import datetime
+
+from agent.runtime.certificates import check_client_certificate
 from agent.runtime.config import AgentRuntimeConfig
 from agent.runtime.core_client import CoreClient
 from agent.runtime.credentials import (
@@ -9,7 +16,7 @@ from agent.runtime.credentials import (
     UnconfiguredSourceMaterialProvider,
 )
 from agent.runtime.discover import DiscoverAssetsHandler
-from agent.runtime.engine import AgentRuntime
+from agent.runtime.engine import AgentRuntime, RuntimeObserver
 from agent.runtime.errors import RuntimeConfigurationError
 from agent.runtime.handlers import TaskHandlerRegistry
 from agent.runtime.transport import MtlsTransport, build_tls_context
@@ -37,8 +44,22 @@ def build_materials(config: AgentRuntimeConfig) -> SourceMaterialProvider:
         ) from None
 
 
-def build_runtime(config: AgentRuntimeConfig) -> AgentRuntime:
+def startup_checks(config: AgentRuntimeConfig) -> datetime:
+    """Fail closed on missing or unsafe files; returns the certificate's ``notAfter``."""
     config.check_files()
+    config.check_permissions()
+    return check_client_certificate(config.client_cert)
+
+
+def build_runtime(
+    config: AgentRuntimeConfig,
+    *,
+    observer: RuntimeObserver | None = None,
+    checked: bool = False,
+) -> AgentRuntime:
+    """``checked``: the caller has just run :func:`startup_checks` itself."""
+    if not checked:
+        startup_checks(config)
     context = build_tls_context(config.client_cert, config.client_key, config.ca_bundle)
     transport = MtlsTransport(config.core_url, context, timeout=config.request_timeout_seconds)
     materials = build_materials(config)
@@ -48,4 +69,5 @@ def build_runtime(config: AgentRuntimeConfig) -> AgentRuntime:
         lease_seconds=config.lease_seconds,
         poll_seconds=config.poll_seconds,
         shutdown_grace_seconds=config.shutdown_grace_seconds,
+        observer=observer,
     )

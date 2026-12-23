@@ -28,6 +28,8 @@ Behaviour:
   transaction and at most its remaining tasks (bounded by the batch limit).
 * **Sanitized logs.** Counts only: no tenant, task or agent identifiers, names or
   exception messages.
+* **Observable (Day 17).** An optional :class:`SchedulerObserver` (the status file) is
+  told about every pass and state change; observer errors never stop the loop.
 """
 
 import hashlib
@@ -213,6 +215,16 @@ class PassReport:
         return bool(self.recovered or (self.health is not None and self.health.changed))
 
 
+class SchedulerObserver(Protocol):
+    """Receives scheduler events (reports carry counts and step names only)."""
+
+    def state(self, name: str) -> None: ...
+
+    def pass_finished(self, report: PassReport, next_wait_seconds: float) -> None: ...
+
+    def pass_crashed(self, cause: str, next_wait_seconds: float) -> None: ...
+
+
 def _error(step: str, exc: BaseException) -> str:
     return f"{step}:{type(exc).__name__}"
 
@@ -231,8 +243,10 @@ class MaintenanceScheduler:
         health: HealthEvaluator | None = None,
         recovery: LeaseRecoverer | None = None,
         monotonic: Callable[[], float] = time.monotonic,
+        observer: SchedulerObserver | None = None,
     ) -> None:
         settings = settings or get_settings()
+        self._observer = observer
         self.interval = float(settings.maintenance_interval_seconds)
         self.max_backoff = float(settings.maintenance_max_backoff_seconds)
         self.batch_limit = settings.maintenance_recovery_batch_limit
@@ -257,6 +271,14 @@ class MaintenanceScheduler:
 
     def __repr__(self) -> str:
         return "MaintenanceScheduler()"
+
+    def _notify(self, event: str, *args: object) -> None:
+        if self._observer is None:
+            return
+        try:
+            getattr(self._observer, event)(*args)
+        except Exception as exc:  # observability must never stop maintenance
+            logger.debug("Scheduler observer failed (%s)", type(exc).__name__)
 
     # ------------------------------------------------------------------ one pass
 
@@ -337,6 +359,7 @@ class MaintenanceScheduler:
             int(self.interval),
             self.batch_limit,
         )
+        self._notify("state", "running")
         while not self._stop.is_set():
             started = self._monotonic()
             try:
@@ -345,15 +368,24 @@ class MaintenanceScheduler:
                 if report.ran or report.errors:
                     self.consecutive_failures = 0 if report.ok else self.consecutive_failures + 1
                 _log(report)
+                self._notify("pass_finished", report, self.next_wait())
             except Exception as exc:  # defensive: a reporting bug must not end the loop
                 self.consecutive_failures += 1
                 logger.error("Maintenance pass crashed (%s)", type(exc).__name__)
+                self._notify("pass_crashed", type(exc).__name__, self.next_wait())
             elapsed = self._monotonic() - started
             self._stop.wait(max(0.0, self.next_wait() - elapsed))
         logger.info("Maintenance scheduler stopped")
+        self._notify("state", "stopped")
 
     def request_stop(self) -> None:
-        self._stop.set()
+        if not self._stop.is_set():
+            self._stop.set()
+            self._notify("state", "stopping")
+
+    def sleep(self, seconds: float) -> bool:
+        """Wait up to ``seconds``; ``True`` if a stop was requested (start-up retries)."""
+        return self._stop.wait(seconds)
 
     @property
     def stopping(self) -> bool:

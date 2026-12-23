@@ -210,7 +210,8 @@ The existing append-only audit protection is unchanged.
   (`python -m backend.agent_gateway.maintenance --loop`) recovers expired and orphaned
   tasks every `MAINTENANCE_INTERVAL_SECONDS`, within each task's `max_attempts`
   ([agents.md](agents.md#maintenance-scheduler-day-16)). It must be deployed as its own
-  process. There is still no automatic retry of tasks that agents report as `failed`;
+  process; Day 17 provides a container image, a compose service and a systemd unit
+  ([agents.md](agents.md#deployment-and-operations-day-17)). There is still no automatic retry of tasks that agents report as `failed`;
   retrying those remains an operator action.
 * **Scan and task lifecycles are linked through `ScanTaskCoordinator` (Day 10,
   [scan-task-coordination.md](scan-task-coordination.md)).** It creates initial tasks and

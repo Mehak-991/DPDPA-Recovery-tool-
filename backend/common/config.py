@@ -4,7 +4,8 @@ No credentials are defined here: connection strings must come from the environme
 """
 
 from functools import lru_cache
-from typing import Self
+from pathlib import Path
+from typing import Literal, Self
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -84,6 +85,15 @@ class Settings(BaseSettings):
     """Full batches drained in one pass before waiting for the next."""
     maintenance_max_backoff_seconds: int = Field(default=300, ge=5, le=3600)
     """Upper bound of the wait after consecutive failed passes."""
+
+    # Service operation (Day 17).
+    log_format: Literal["text", "json"] = "text"
+    """Log line format of standalone Core services (the maintenance scheduler)."""
+    maintenance_status_file: Path | None = None
+    """Status file written by ``--loop`` and read by ``--health-check`` (its directory
+    must exist). Unset: no status file."""
+    maintenance_startup_timeout_seconds: int = Field(default=60, ge=0, le=600)
+    """How long ``--loop`` waits for PostgreSQL at start-up before exiting with code 4."""
 
     @model_validator(mode="after")
     def _maintenance_backoff_bound(self) -> Self:

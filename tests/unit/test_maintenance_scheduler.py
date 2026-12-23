@@ -408,7 +408,15 @@ def test_run_scheduler_stops_gracefully_on_a_signal(monkeypatch: pytest.MonkeyPa
     previous = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM)}
     monkeypatch.setattr(maintenance, "MaintenanceScheduler", FakeScheduler)
     try:
-        assert maintenance.run_scheduler(lambda: None, settings()) == 0  # type: ignore[arg-type, return-value]
+        # Day 17: the start-up database check is injected (it has its own tests).
+        assert (
+            maintenance.run_scheduler(
+                lambda: None,  # type: ignore[arg-type, return-value]
+                settings(),
+                check_database=lambda sleep: True,
+            )
+            == 0
+        )
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)

@@ -7,7 +7,7 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 16, Core maintenance scheduler (automated health and task recovery). PostgreSQL/Redis services,
+> **Status:** Day 17, production deployment packaging and service management. PostgreSQL/Redis services,
 > schema and migrations exist. The Core manages scan lifecycles and persistent scan
 > tasks (claiming, retries, audit; no execution yet), creates and cancels a scan's tasks
 > atomically, and exposes them through an OIDC/JWT-authenticated, tenant-isolated REST
@@ -24,6 +24,12 @@ principal rights requests, retention, and breach response.
 > mTLS, confirms start and lease before executing, and runs `discover_assets` against
 > PostgreSQL, MySQL and S3. Credentials are resolved locally and fail closed. Results
 > stay on the agent; there is no result ingestion yet.
+> Both the agent and the scheduler ship as non-root container images, compose services
+> and hardened systemd units. They check their configuration, certificates, file
+> permissions and database at start-up, use clear exit codes, write JSON logs, and keep
+> a status file for `--health-check`
+> ([docs/agents.md](docs/agents.md#deployment-and-operations-day-17)). Production
+> deployment itself has not been performed or verified.
 > The
 > Scanner Agent reads PostgreSQL, MySQL and Amazon S3 through one connector contract,
 > detects seven personal-data categories, validates checksums, masks values, scores
@@ -108,7 +114,7 @@ Runs **inside the client's environment**.
 | Cache / queue  | Redis 8                                                     |
 | Frontend       | React + TypeScript + Vite                                   |
 | Quality        | pytest, pytest-asyncio, Ruff, mypy                          |
-| Infrastructure | Docker Compose (local PostgreSQL + Redis)                   |
+| Infrastructure | Docker Compose (local PostgreSQL + Redis; opt-in scheduler), agent and Core images, systemd units |
 
 ## 7. Repository structure
 
@@ -136,7 +142,8 @@ Runs **inside the client's environment**.
 │   └── evaluation/       #   seeded corpus, ground truth, seeding, metrics, baseline report
 ├── console/              # Web console (React + TypeScript + Vite)
 ├── infrastructure/
-│   └── docker/           # Container and compose definitions (later)
+│   ├── docker/           # agent.Dockerfile, core.Dockerfile, agent.compose.yml (Day 17)
+│   └── systemd/          # scanner-agent and maintenance-scheduler service units (Day 17)
 ├── tests/
 │   ├── unit/
 │   ├── integration/

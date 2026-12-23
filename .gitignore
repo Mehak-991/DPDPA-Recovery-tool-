@@ -4,6 +4,11 @@
 !.env.example
 *.pem
 *.key
+*.crt
+*.p12
+*.pfx
+# Scanner Agent deployment settings (may hold DPDPA_SRC_* passwords)
+infrastructure/docker/agent.env
 
 # --- Python ---
 __pycache__/

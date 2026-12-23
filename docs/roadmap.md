@@ -105,6 +105,29 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   Still pending:
   * clearing pending reservations of revoked agents;
   * health dashboards and alerting.
+* **Production deployment and service management (Day 17, done; not deployed to
+  production).**
+  * Images: `infrastructure/docker/agent.Dockerfile` (agent code only) and
+    `core.Dockerfile` (Core code; default command is the scheduler). Both are non-root,
+    use locked dependencies and contain no secrets; `.dockerignore` is an allow-list.
+  * Services: the scheduler in `docker-compose.yml` (opt-in profile `core-services`),
+    the agent in its own compose file, and two hardened systemd units.
+  * Start-up checks:
+    * agent: key and file permissions, certificate validity;
+    * scheduler: PostgreSQL only, reachable within a timeout (exit 4), schema at head.
+  * Clear exit codes for supervisors.
+  * Monitoring: a 0600 status file per service with `--health-check`, and JSON logs
+    without tracebacks.
+  * Adds `cryptography` as a direct dependency (it was already locked). No migration and
+    no API change ([agents.md](agents.md#deployment-and-operations-day-17)).
+
+  Still pending:
+  * a real production deployment;
+  * the systemd units tested on a Linux host;
+  * metrics and alerting;
+  * image digest pinning and scanning;
+  * an agent installer or Windows service;
+  * packaging of the API and its mTLS proxy.
 * **Maintenance scheduler (Day 16, done).**
   * `python -m backend.agent_gateway.maintenance --loop` runs health evaluation and
     lease recovery periodically as a standalone process, reusing the Day 14 services.
@@ -113,9 +136,8 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   * `MAINTENANCE_*` settings; no migration and no API change
     ([agents.md](agents.md#maintenance-scheduler-day-16)).
 
-  Still pending:
-  * deployment manifests (service unit or container) and supervision;
-  * scheduler metrics, a liveness signal and alerting.
+  Still pending: scheduler metrics and alerting (deployment and a liveness signal came
+  with Day 17).
 * **Scanner Agent runtime (Day 15, `discover_assets` done).** `python -m agent.runtime`:
   * mTLS client (stdlib, TLS 1.2+, strict verification), check-in and heartbeats;
   * claim, confirmed start and a confirmed lease before execution, with conservative

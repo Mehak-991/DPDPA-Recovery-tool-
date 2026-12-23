@@ -20,18 +20,31 @@ Variable                               Meaning
                                        0-300 (default 30)
 ``DPDPA_AGENT_MAX_ASSETS``             Discovery cap per task, 1-100000 (default 10000)
 ``DPDPA_AGENT_STATE_DIR``              Existing S3 snapshot store location (optional)
+``DPDPA_AGENT_STATUS_FILE``            Status file for ``--health-check`` (optional; its
+                                       directory must exist; Day 17)
+``DPDPA_AGENT_LOG_FORMAT``             ``text`` (default) or ``json`` (Day 17)
 =====================================  ===================================================
+
+File permissions (POSIX, checked at start-up by :meth:`AgentRuntimeConfig.check_permissions`):
+the private key must not be accessible by group or others (``chmod 600`` or ``400``);
+the certificate, CA bundle and sources file must not be writable by group or others.
+Files inside systemd's per-service ``$CREDENTIALS_DIRECTORY`` (``LoadCredential=``) are
+only checked for access by others: systemd grants the service user read access through
+an ACL, which shows as group bits, and the directory is private to the service.
+On Windows these mode checks do not apply; restrict the files with ACLs instead.
 """
 
 import os
+import stat
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from agent.runtime.errors import RuntimeConfigurationError
 
 PREFIX = "DPDPA_AGENT_"
+LOG_FORMATS = ("text", "json")
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +60,8 @@ class AgentRuntimeConfig:
     shutdown_grace_seconds: float = 30.0
     max_assets: int = 10_000
     state_dir: Path | None = None
+    status_file: Path | None = None
+    log_format: str = "text"
 
     def __post_init__(self) -> None:
         check_core_url(self.core_url)
@@ -55,6 +70,8 @@ class AgentRuntimeConfig:
         _bounded("LEASE_SECONDS", self.lease_seconds, 60, 3600, integer=True)
         _bounded("SHUTDOWN_GRACE_SECONDS", self.shutdown_grace_seconds, 0, 300)
         _bounded("MAX_ASSETS", self.max_assets, 1, 100_000, integer=True)
+        if self.log_format not in LOG_FORMATS:
+            raise RuntimeConfigurationError(f"{PREFIX}LOG_FORMAT must be 'text' or 'json'")
 
     def check_files(self) -> None:
         """All configured files must exist (checked at start-up, not on import)."""
@@ -66,6 +83,42 @@ class AgentRuntimeConfig:
         ):
             if path is not None and not path.is_file():
                 raise RuntimeConfigurationError(f"{PREFIX}{name} does not name a readable file")
+        if self.status_file is not None and not self.status_file.parent.is_dir():
+            raise RuntimeConfigurationError(f"{PREFIX}STATUS_FILE must be in an existing directory")
+
+    def check_permissions(
+        self,
+        *,
+        posix: bool | None = None,
+        stat_file: Callable[[Path], os.stat_result] = os.stat,
+        credentials_dir: str | None = None,
+    ) -> None:
+        """Refuse files that other local users could read (the key) or replace (the
+        certificate, CA bundle and sources file). POSIX only; a no-op on Windows."""
+        if not (os.name == "posix" if posix is None else posix):
+            return
+        if credentials_dir is None:
+            credentials_dir = os.environ.get("CREDENTIALS_DIRECTORY") or None
+        managed = Path(os.path.abspath(credentials_dir)) if credentials_dir else None
+        checks: list[tuple[str, Path | None, int, str]] = [
+            ("CLIENT_KEY", self.client_key, 0o077, "accessible by group or others (chmod 600)"),
+            ("CLIENT_CERT", self.client_cert, 0o022, "writable by group or others"),
+            ("CA_BUNDLE", self.ca_bundle, 0o022, "writable by group or others"),
+            ("SOURCES_FILE", self.sources_file, 0o022, "writable by group or others"),
+        ]
+        for name, path, forbidden, problem in checks:
+            if path is None:
+                continue
+            try:
+                mode = stat.S_IMODE(stat_file(path).st_mode)
+            except OSError:
+                raise RuntimeConfigurationError(
+                    f"{PREFIX}{name} does not name a readable file"
+                ) from None
+            if managed is not None and Path(os.path.abspath(path)).parent == managed:
+                forbidden &= 0o007  # systemd credential: the ACL mask shows as group bits
+            if mode & forbidden:
+                raise RuntimeConfigurationError(f"{PREFIX}{name} must not be {problem}")
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> "AgentRuntimeConfig":
@@ -92,6 +145,7 @@ class AgentRuntimeConfig:
 
         sources = get("SOURCES_FILE")
         state = get("STATE_DIR")
+        status = get("STATUS_FILE")
         return cls(
             core_url=required("CORE_URL"),
             client_cert=Path(required("CLIENT_CERT")),
@@ -104,6 +158,8 @@ class AgentRuntimeConfig:
             shutdown_grace_seconds=number("SHUTDOWN_GRACE_SECONDS", 30.0),
             max_assets=int(number("MAX_ASSETS", 10_000, integer=True)),
             state_dir=Path(state) if state else None,
+            status_file=Path(status) if status else None,
+            log_format=(get("LOG_FORMAT") or "text").lower(),
         )
 
 
