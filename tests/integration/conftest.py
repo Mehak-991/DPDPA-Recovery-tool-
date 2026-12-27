@@ -4,7 +4,8 @@ Uses a SEPARATE throwaway database (default "discovery_test"), built with Alembi
 migrations. The application database is never touched. All tests are skipped when
 PostgreSQL is not reachable.
 
-Override the target with TEST_DATABASE_URL if needed.
+By default the test database sits on the server of DATABASE_URL. Override the target with
+TEST_DATABASE_URL if needed. It is dropped and recreated, so its name must end with "_test".
 """
 
 import os
@@ -20,6 +21,7 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from backend.common.config import get_settings
+from tests.database_guard import UnsafeTestDatabaseError, check_test_target
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_DB_NAME = "discovery_test"
@@ -47,8 +49,10 @@ def test_db_url() -> URL:
     if url is None:
         pytest.skip("DATABASE_URL / TEST_DATABASE_URL not configured")
     app_url = get_settings().database_url
-    if app_url and url.database == make_url(app_url).database:
-        pytest.fail("Refusing to run integration tests against the application database")
+    try:
+        check_test_target(url, make_url(app_url).database if app_url else None)
+    except UnsafeTestDatabaseError as exc:
+        pytest.fail(str(exc))
 
     admin = create_engine(
         url.set(database="postgres"),

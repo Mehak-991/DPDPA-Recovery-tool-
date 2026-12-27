@@ -28,7 +28,8 @@ User=dpdpa-agent
 Group=dpdpa-agent
 WorkingDirectory=/opt/dpdpa
 # Settings first; the file paths below are set by this unit, so do not set
-# DPDPA_AGENT_CLIENT_CERT/_KEY/_CA_BUNDLE/_SOURCES_FILE/_STATUS_FILE in agent.env.
+# DPDPA_AGENT_CLIENT_CERT/_KEY/_CA_BUNDLE/_SOURCES_FILE/_STATUS_FILE/_STATE_DIR in
+# agent.env.
 EnvironmentFile=/etc/dpdpa/agent.env
 LoadCredential=client.crt:/etc/dpdpa/agent/client.crt
 LoadCredential=client.key:/etc/dpdpa/agent/client.key
@@ -74,9 +75,12 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 UMask=0077
-# If DPDPA_AGENT_STATE_DIR is used (S3 snapshots), allow writing to it, e.g.:
-# StateDirectory=dpdpa-agent
-# Environment=DPDPA_AGENT_STATE_DIR=%S/dpdpa-agent
+# Private, persistent state (/var/lib/dpdpa-agent), the only writable path besides the
+# runtime directory: the key for opaque asset names (Day 20). Back it up: with a new key,
+# assets whose name was replaced are reported as missing and new.
+StateDirectory=dpdpa-agent
+StateDirectoryMode=0700
+Environment=DPDPA_AGENT_STATE_DIR=%S/dpdpa-agent
 
 [Install]
 WantedBy=multi-user.target

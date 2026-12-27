@@ -1,4 +1,5 @@
-"""Agent maintenance: health evaluation, then lease recovery (Day 14), and its CLI.
+"""Agent maintenance: health evaluation, lease recovery (Day 14), then scan settlement
+(Day 20), and its CLI.
 
 :func:`run_maintenance_pass` is one pass as a plain function (cron job, systemd timer,
 Kubernetes CronJob). Since Day 16 the CLI can also run the periodic scheduler
@@ -48,6 +49,7 @@ from backend.agent_gateway.scheduler_status import SERVICE, SchedulerStatus, hea
 from backend.common.config import Settings, describe_settings_error, get_settings
 from backend.common.observability import configure_logging
 from backend.orchestrator.errors import ScanPersistenceError
+from backend.orchestrator.settlement import ScanSettlementService, SettlementResult
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,7 @@ DatabaseCheck = Callable[[Callable[[float], bool]], bool]
 class MaintenanceResult:
     health: HealthPassResult
     recovery: RecoveryResult
+    settlement: SettlementResult
 
 
 def run_maintenance_pass(
@@ -77,7 +80,12 @@ def run_maintenance_pass(
     health, recovery = build_services(session_factory, settings or get_settings(), clock=clock)
     health_result = health.evaluate(tenant_id=tenant_id)
     recovery_result = recovery.recover(tenant_id=tenant_id, limit=recovery_limit)
-    return MaintenanceResult(health=health_result, recovery=recovery_result)
+    settlement_result = ScanSettlementService(session_factory, clock=clock).settle(
+        tenant_id=tenant_id, limit=recovery_limit
+    )
+    return MaintenanceResult(
+        health=health_result, recovery=recovery_result, settlement=settlement_result
+    )
 
 
 def _settings() -> Settings | None:
@@ -201,7 +209,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"health: evaluated={result.health.evaluated} changed={result.health.changed} "
         f"skipped={result.health.skipped_locked}; "
         f"recovery: recovered={len(result.recovery.recovered)} "
-        f"skipped={result.recovery.skipped} failed={result.recovery.failed}"
+        f"skipped={result.recovery.skipped} failed={result.recovery.failed}; "
+        f"scans: settled={result.settlement.settled} "
+        f"skipped={result.settlement.skipped} failed={result.settlement.failed}"
     )
     return EXIT_OK
 

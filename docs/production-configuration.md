@@ -171,4 +171,11 @@ include the client address and the request path with its query string.
 - [ ] A request to the agent listener without a client certificate is refused.
 - [ ] A direct request to the Core with forged certificate headers answers 401.
 - [ ] The database roles protect `audit_log` ([database.md](database.md)).
-- [ ] Rate limits and request-size limits are set at the proxy; the Core has none.
+- [ ] Rate limits are set at the proxy; the Core has none. The Core refuses bodies over 1 MiB;
+      set a similar limit at the proxy.
+- [ ] The maintenance scheduler runs. Without it, failed scans are neither retried nor closed.
+- [ ] The identity provider issues the `assets:read` scope.
+- [ ] Only administrators can run `python -m backend.admin` or read `DATABASE_URL`.
+- [ ] The agent's state directory is persistent and backed up.
+- [ ] Table names of each source were reviewed for people's names before its first scan
+      ([asset-inventory.md](asset-inventory.md#what-the-agent-sends)).

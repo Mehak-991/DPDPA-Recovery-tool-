@@ -7,7 +7,8 @@ no endpoint accepts an agent id or tenant id from the client.
 
 The routes are thin wrappers around :class:`AgentGatewayService`, which reuses the
 existing task service (state machine, ownership, scan checks, attempt limits, locks
-and audit events).
+and audit events). The two ``assets`` routes (Day 20) wrap
+:class:`~backend.agent_gateway.ingestion.AssetIngestionService`.
 """
 
 import uuid
@@ -23,17 +24,26 @@ from backend.agent_gateway import (
     AgentStatusView,
     AgentTaskView,
 )
+from backend.agent_gateway.ingestion import (
+    MAX_BATCH_ASSETS,
+    MAX_TASK_ASSETS,
+    AssetIngestionService,
+)
 from backend.agent_registry.authentication import AgentPrincipal
 from backend.api.agent_auth import get_agent_principal
 from backend.api.errors import ErrorResponse
 from backend.api.v1.schemas import PageInfo
 from backend.common.config import get_settings
 from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, MAX_OFFSET, MAX_PAGE_SIZE
+from backend.orchestrator.settlement import ScanSettlementService
 from backend.orchestrator.task_service import MAX_LEASE, MIN_LEASE
+from backend.store.asset_repository import ASSET_PATH_PATTERN, AssetRecord
 from backend.store.database import get_session_factory
+from backend.store.models.discovery_staging import MAX_ASSET_PATH_LENGTH
 from backend.store.models.enums import (
     AgentOperationalStatus,
     AgentRegistrationStatus,
+    AssetType,
     FailureCategory,
     TaskStatus,
     TaskType,
@@ -105,6 +115,78 @@ class TaskStatusUpdateRequest(BaseModel):
         ):
             raise ValueError("failure fields are only allowed when status is failed")
         return self
+
+
+Attempt = Annotated[
+    int, Field(ge=1, le=10, description="`attempt_count` from the answer to `start`.")
+]
+
+
+class DiscoveredAsset(BaseModel):
+    """Metadata of one asset. Names that could contain personal data must be replaced by
+    an opaque reference (`~` and 16 hex digits) before they are sent."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    path: str = Field(max_length=MAX_ASSET_PATH_LENGTH, pattern=ASSET_PATH_PATTERN)
+    asset_type: Literal["table"]
+    size_bytes: int | None = Field(default=None, ge=0, le=2**63 - 1)
+    source_modified_at: AwareDatetime | None = None
+
+    def to_record(self) -> AssetRecord:
+        return AssetRecord(
+            path=self.path,
+            asset_type=AssetType(self.asset_type),
+            size_bytes=self.size_bytes,
+            source_modified_at=self.source_modified_at,
+        )
+
+
+class AssetBatchRequest(BaseModel):
+    """One batch of discovered assets, with distinct paths."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        json_schema_extra={
+            "examples": [
+                {
+                    "attempt": 1,
+                    "assets": [
+                        {"path": "public.customers", "asset_type": "table", "size_bytes": 81920}
+                    ],
+                }
+            ]
+        },
+    )
+
+    attempt: Attempt
+    assets: list[DiscoveredAsset] = Field(min_length=1, max_length=MAX_BATCH_ASSETS)
+
+    @model_validator(mode="after")
+    def _distinct(self) -> Self:
+        if len({a.path for a in self.assets}) != len(self.assets):
+            raise ValueError("asset paths must be distinct within a batch")
+        return self
+
+
+class AssetBatchResponse(BaseModel):
+    received: int = Field(description="Assets in this batch.")
+    staged: int = Field(description="Distinct assets received for this attempt so far.")
+
+
+class CompleteAssetsRequest(BaseModel):
+    """Confirm the complete result of a discovery."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        frozen=True,
+        json_schema_extra={"examples": [{"attempt": 1, "asset_count": 42, "truncated": False}]},
+    )
+
+    attempt: Attempt
+    asset_count: int = Field(ge=0, le=MAX_TASK_ASSETS)
+    truncated: bool = Field(description="True if the agent stopped at its own limit.")
 
 
 class CheckInResponse(BaseModel):
@@ -279,8 +361,16 @@ def get_agent_gateway(
     return AgentGatewayService.from_settings(session_factory, get_settings())
 
 
+def get_asset_ingestion(
+    session_factory: Annotated[sessionmaker[Session], Depends(get_session_factory)],
+    gateway: Annotated[AgentGatewayService, Depends(get_agent_gateway)],
+) -> AssetIngestionService:
+    return AssetIngestionService(gateway, ScanSettlementService(session_factory))
+
+
 Agent = Annotated[AgentPrincipal, Depends(get_agent_principal)]
 Gateway = Annotated[AgentGatewayService, Depends(get_agent_gateway)]
+Ingestion = Annotated[AssetIngestionService, Depends(get_asset_ingestion)]
 TaskId = Annotated[uuid.UUID, Path(description="Task id (UUID).")]
 
 
@@ -292,6 +382,7 @@ def _errors(*codes: int) -> dict[int | str, dict[str, Any]]:
         404: "Not found, or not visible to this agent.",
         409: "The task transition is not allowed (state, ownership, scan status, attempts, "
         "or `task_lease_expired`).",
+        413: "The request body is over 1 MiB.",
         422: "Request validation failed.",
         503: "Temporarily unavailable, or agent authentication not configured.",
     }
@@ -489,4 +580,52 @@ def report_status(
         view = gateway.fail(
             agent, task_id, category=body.failure_category, failure_code=body.failure_code
         )
+    return AgentTaskActionResponse.from_view(view)
+
+
+@router.post(
+    "/tasks/{task_id}/assets",
+    response_model=AssetBatchResponse,
+    summary="Upload discovered assets",
+    description=(
+        "Upload a batch (1-500) of asset metadata for a running `discover_assets` task "
+        "this agent holds, on a PostgreSQL or MySQL source. The batch is only staged: the "
+        "inventory changes when `assets/complete` is accepted. Repeating a batch is safe. "
+        "`409`: `stale_attempt`, `asset_limit_exceeded` (100,000 per task), "
+        "`results_not_accepted`, `task_lease_expired`, or the task or scan is not running."
+    ),
+    responses=_errors(400, 401, 404, 409, 413, 422, 503),
+)
+def upload_assets(
+    task_id: TaskId, body: AssetBatchRequest, agent: Agent, ingestion: Ingestion
+) -> AssetBatchResponse:
+    receipt = ingestion.store_batch(
+        agent, task_id, attempt=body.attempt, assets=[a.to_record() for a in body.assets]
+    )
+    return AssetBatchResponse(received=receipt.received, staged=receipt.staged)
+
+
+@router.post(
+    "/tasks/{task_id}/assets/complete",
+    response_model=AgentTaskActionResponse,
+    summary="Complete a discovery with its assets",
+    description=(
+        "Accept the uploaded assets as the source's inventory and complete the task, in one "
+        "transaction. Replaces `status: completed` for `discover_assets` tasks. "
+        "`asset_count` must equal the number of assets received "
+        "(`409 asset_count_mismatch`). The scan completes when all its tasks have. "
+        "Repeating the same request answers `changed: false`."
+    ),
+    responses=_errors(400, 401, 404, 409, 413, 422, 503),
+)
+def complete_assets(
+    task_id: TaskId, body: CompleteAssetsRequest, agent: Agent, ingestion: Ingestion
+) -> AgentTaskActionResponse:
+    view = ingestion.complete(
+        agent,
+        task_id,
+        attempt=body.attempt,
+        asset_count=body.asset_count,
+        truncated=body.truncated,
+    )
     return AgentTaskActionResponse.from_view(view)

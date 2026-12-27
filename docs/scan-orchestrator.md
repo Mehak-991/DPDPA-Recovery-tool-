@@ -174,10 +174,12 @@ only.
 * **Failure category lives only in the audit log:** querying failed scans by category
   needs the audit table, or a future `scans.failure_category` column (a migration needing
   approval).
+* **Scan completion (Day 20):** scans are closed from their tasks' results, see
+  [asset-inventory.md](asset-inventory.md#how-a-scan-ends).
 * **No scan-level retry:** a failed scan stays failed, and a new scan is created to
   retry. Task-level attempts and retries exist since Day 9 ([scan-tasks.md](scan-tasks.md)).
-* **No staleness handling:** a scan whose agent disappears stays `running` until it is
-  cancelled; heartbeats and timeouts are planned.
+* **Staleness:** a scan whose agent disappears is recovered through its task's lease and then
+  retried or failed. Both need the maintenance scheduler to run.
 
 ## Planned integration
 

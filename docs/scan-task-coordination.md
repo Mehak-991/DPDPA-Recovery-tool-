@@ -148,8 +148,9 @@ makes the task executable. **The scan and task state machines are unchanged.**
   left unchanged for compatibility. Its leftover tasks cannot be claimed, started or
   completed, and calling `ScanTaskCoordinator.cancel_scan` closes them. New callers
   should use the coordinator.
-* **Completing or failing a scan doesn't check or close its tasks.** Policy for that
-  belongs with execution and agent reporting.
+* **`complete_scan` and `fail_scan` don't check or close a scan's tasks.** Since Day 20
+  scans are normally closed by scan settlement, which does
+  ([asset-inventory.md](asset-inventory.md#how-a-scan-ends)).
 * **There is no database uniqueness constraint on `(scan_id, task_type)`.** Coordinated
   creation is deduplicated under the scan lock, while an operator's explicit
   `create_task` may still add more tasks of a type, for example per-asset sample tasks.

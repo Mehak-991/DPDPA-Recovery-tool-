@@ -31,6 +31,7 @@ EXPECTED_TABLES = {
     "audit_log",
     "scan_tasks",
     "agents",
+    "discovery_staging",
 }
 ALL_MODELS = [Tenant, DataSource, Scan, DataAsset, Field, Finding, AuditLog, ScanTask, Agent]
 
@@ -100,6 +101,7 @@ def test_foreign_keys_and_delete_rules() -> None:
         "source_id": ("data_sources.id", "CASCADE"),
     }
     assert _fk_targets(DataAsset) == {
+        "last_scan_id": ("scans.id", "SET NULL"),
         "tenant_id": ("tenants.id", "CASCADE"),
         "source_id": ("data_sources.id", "CASCADE"),
     }

@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol
 
-from agent.runtime.core_client import TaskInfo
+from agent.runtime.core_client import AssetUpload, TaskInfo
 
 
 class DuplicateHandlerError(ValueError):
@@ -58,12 +58,21 @@ class TaskContext:
 
 
 @dataclass(frozen=True, slots=True)
+class Inventory:
+    """Asset metadata for the Core: safe names, kinds and sizes only."""
+
+    assets: tuple[AssetUpload, ...] = field(repr=False)
+    truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
 class TaskOutcome:
     """What a successful handler produced. ``summary`` holds counts only (safe to log);
-    ``result`` stays on the agent (there is no result-ingestion API yet)."""
+    ``result`` stays on the agent; ``inventory`` is the only part sent to the Core."""
 
     summary: Mapping[str, int]
     result: Any = field(default=None, repr=False)
+    inventory: Inventory | None = None
 
 
 class TaskHandler(Protocol):

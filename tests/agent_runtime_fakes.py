@@ -66,6 +66,8 @@ class FakeCore:
         self.failures: dict[str, deque[Any]] = defaultdict(deque)
         self.always_fail: dict[str, Any] = {}
         self.lock = threading.Lock()
+        self.staged: dict[tuple[str, int], dict[str, Any]] = {}
+        """Uploaded assets by task and attempt."""
 
     # -------------------------------------------------------------- set-up
 
@@ -98,9 +100,9 @@ class FakeCore:
         assert method == "POST" and path.startswith("/api/v1/agent/")
         parts = path.removeprefix("/api/v1/agent/").split("/")
         payload = json.loads(body) if body else None
-        if parts[0] == "tasks" and len(parts) == 3:
+        if parts[0] == "tasks" and len(parts) >= 3:
             task_id: str | None = parts[1]
-            action = parts[2]
+            action = "/".join(parts[2:])  # "assets/complete"
         else:
             task_id = None
             action = parts[-1]
@@ -152,4 +154,13 @@ class FakeCore:
             task["status"] = "pending"
         elif action == "status":
             task["status"] = payload["status"]
+        elif action == "assets":
+            staged = self.staged.setdefault((task_id, payload["attempt"]), {})
+            staged.update({a["path"]: a for a in payload["assets"]})
+            return self._ok({"received": len(payload["assets"]), "staged": len(staged)})
+        elif action == "assets/complete":
+            staged = self.staged.get((task_id, payload["attempt"]), {})
+            if payload["asset_count"] != len(staged):
+                return self._error(409, "asset_count_mismatch")
+            task["status"] = "completed"
         return self._ok({"task": task, "changed": True})

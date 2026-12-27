@@ -71,6 +71,7 @@ The tenant must exist in `tenants`, otherwise `403 tenant_not_provisioned`.
 | `agents:read` | list and get agents |
 | `agents:write` | register and deactivate agents |
 | `agents:approve` | approve, activate and revoke agents (approver ≠ registrant) |
+| `assets:read` | list a data source's assets (Day 20) |
 
 **Fail closed.** If the auth settings are missing:
 * requests without a token get `401`;
@@ -103,6 +104,11 @@ that is missing and one that belongs to another tenant both give the same
 | `POST /api/v1/agents/{agent_id}/activate` | `agents:approve` | `200` | 401, 403, 404, 409, 422, 503 |
 | `POST /api/v1/agents/{agent_id}/deactivate` | `agents:write` | `200` | 401, 403, 404, 409, 422, 503 |
 | `POST /api/v1/agents/{agent_id}/revoke` | `agents:approve` | `200` | 401, 403, 404, 409, 422, 503 |
+| `GET /api/v1/data-sources/{source_id}/assets` | `assets:read` | `200` page | 401, 403, 404, 422, 503 |
+
+The assets endpoint is described in
+[asset-inventory.md](asset-inventory.md#reading-the-inventory). Every endpoint refuses a body
+over 1 MiB with `413`.
 
 ### Create a scan
 
@@ -279,8 +285,9 @@ Every error has the same body and an `X-Request-ID` header:
 | 400 | `invalid_data_source`, `invalid_scan_configuration`, `invalid_task_configuration`, `invalid_certificate`, `invalid_agent_input`, `agent_not_assignable` | domain validation |
 | 401 | `unauthenticated`, `invalid_token`, `agent_unauthenticated` | missing, malformed, expired or untrusted token (`WWW-Authenticate: Bearer`); agent endpoints: any certificate authentication failure (one generic answer) |
 | 403 | `insufficient_scope`, `tenant_not_provisioned`, `four_eyes_required` | authenticated but not allowed |
-| 404 | `scan_not_found`, `task_not_found`, `agent_not_found`, `not_found` | missing, or another tenant's |
+| 404 | `scan_not_found`, `task_not_found`, `agent_not_found`, `data_source_not_found`, `not_found` | missing, or another tenant's |
 | 409 | `scan_already_completed`, `cancellation_not_permitted`, `invalid_task_transition`, … | lifecycle conflict (existing domain codes) |
+| 413 | `payload_too_large` | request body over 1 MiB |
 | 422 | `validation_error` | bad UUID, enum, bounds or body. `details` lists `loc`, `type` and `msg`; **the submitted value is never echoed** |
 | 503 | `service_unavailable` (`Retry-After: 1`), `authentication_not_configured`, `authentication_unavailable`, `agent_authentication_not_configured` | database failure or lock timeout (nothing committed), auth unavailable |
 | 500 | `internal_error` | unexpected error |

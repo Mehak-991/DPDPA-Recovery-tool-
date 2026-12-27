@@ -17,6 +17,9 @@ here talks to a database or S3 directly.
 * **Safe output:** asset ids (``schema.table`` or the S3 ``key_ref`` fingerprint), kind,
   container (schema or bucket), size, ETag and last-modified. Never object keys, file
   names, row values, credentials or connection strings.
+* **Sent to the Core (Day 20):** for PostgreSQL and MySQL, an :class:`Inventory` of table
+  names made safe by :mod:`agent.runtime.asset_names`. Everything else stays here, and
+  S3 results are never sent (S3 is not part of the pilot; ``bootstrap.py`` refuses it).
 
 Parameters (validated again here): ``schemas`` (SQL identifiers; must lie within the
 local definition's allow-list when one is set) and ``incremental`` (bool).
@@ -24,7 +27,7 @@ local definition's allow-list when one is set) and ``incremental`` (bool).
 
 import logging
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -41,6 +44,8 @@ from agent.connectors.registry import ConnectorRegistry, build_default_registry
 from agent.connectors.s3 import S3ConnectorConfig
 from agent.connectors.s3.errors import S3ConnectorError
 from agent.connectors.s3.snapshot_store import LocalSnapshotStore
+from agent.runtime.asset_names import AssetNamer
+from agent.runtime.core_client import AssetUpload
 from agent.runtime.credentials import (
     CredentialUnavailableError,
     DatabaseMaterial,
@@ -48,7 +53,7 @@ from agent.runtime.credentials import (
     SourceMaterialProvider,
 )
 from agent.runtime.errors import TaskFailure, safe_code
-from agent.runtime.handlers import TaskContext, TaskOutcome
+from agent.runtime.handlers import Inventory, TaskContext, TaskOutcome
 
 logger = logging.getLogger(__name__)
 
@@ -122,13 +127,18 @@ class DiscoverAssetsHandler:
         state_dir: Path | None = None,
         engine_factory: EngineFactory = default_engine,
         s3_client_factory: S3ClientFactory | None = None,
+        source_types: Collection[str] | None = None,
     ) -> None:
+        """``source_types`` limits the handler to these types (default: every registered
+        connector)."""
         self._materials = materials
         self._connectors = connectors or build_default_registry()
         self._max_assets = max_assets
         self._state_dir = state_dir
         self._engine_factory = engine_factory
         self._s3_client_factory = s3_client_factory
+        self._source_types = frozenset(source_types) if source_types is not None else None
+        self._namer = AssetNamer(state_dir)
 
     def __repr__(self) -> str:
         return "DiscoverAssetsHandler()"
@@ -157,6 +167,8 @@ class DiscoverAssetsHandler:
         task = context.task
         if not self._connectors.is_registered(task.source_type):
             raise TaskFailure("unsupported_operation", "unsupported_source_type")
+        if self._source_types is not None and task.source_type not in self._source_types:
+            raise TaskFailure("unsupported_operation", "source_type_not_enabled")
         try:
             material = self._materials.resolve(task.source_id, task.source_type)
         except CredentialUnavailableError as exc:
@@ -178,7 +190,24 @@ class DiscoverAssetsHandler:
             result.source_type,
             " (truncated)" if result.truncated else "",
         )
-        return TaskOutcome(summary=result.summary(), result=result)
+        inventory = self._inventory(result) if isinstance(material, DatabaseMaterial) else None
+        return TaskOutcome(summary=result.summary(), result=result, inventory=inventory)
+
+    def _inventory(self, result: DiscoveryResult) -> Inventory:
+        uploads = []
+        for asset in result.assets:
+            if not asset.container:
+                raise TaskFailure("asset_discovery", "schema_unknown")
+            table = asset.asset_id.removeprefix(f"{asset.container}.")  # both may contain dots
+            uploads.append(
+                AssetUpload(
+                    path=self._namer.path(asset.container, table),
+                    asset_type=asset.kind,
+                    size_bytes=asset.size_bytes,
+                    source_modified_at=asset.last_modified,
+                )
+            )
+        return Inventory(tuple(uploads), result.truncated)
 
     def _bounded(self, assets: list[AssetRef]) -> tuple[list[AssetRef], bool]:
         truncated = len(assets) > self._max_assets

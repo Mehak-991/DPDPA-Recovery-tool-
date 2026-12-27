@@ -213,6 +213,7 @@ def _validation_error(request: Request, exc: Exception) -> Response:
 _HTTP_CODES: Final = {
     status.HTTP_404_NOT_FOUND: ("not_found", "Not found"),
     status.HTTP_405_METHOD_NOT_ALLOWED: ("method_not_allowed", "Method not allowed"),
+    status.HTTP_413_CONTENT_TOO_LARGE: ("payload_too_large", "The request body is too large"),
 }
 
 

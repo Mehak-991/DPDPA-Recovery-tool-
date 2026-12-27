@@ -23,14 +23,17 @@ Since Day 17 the Scanner Agent and the maintenance scheduler have container imag
 compose services, systemd units, start-up checks, a status file with `--health-check`,
 and JSON logs. See [Deployment and operations](#deployment-and-operations-day-17).
 
+Since Day 20 the agent uploads the tables it discovered in PostgreSQL and MySQL, and the
+Core keeps an inventory of them. See [asset-inventory.md](asset-inventory.md).
+
 **Not included (later stages):** other task types (metadata extraction, sampling,
-classification), PII classification in the runtime, result ingestion, Celery/Redis
-dispatch, push notifications to agents, monitoring dashboards and an agent installer.
+classification), PII classification in the runtime, Celery/Redis dispatch, push notifications to agents, monitoring dashboards and an agent installer.
 
 Code:
 * `backend/api/agent_auth.py`: the trusted-proxy mTLS boundary;
 * `backend/api/v1/agent_channel.py`: routes and schemas;
 * `backend/agent_gateway/service.py`: the gateway;
+* `backend/agent_gateway/ingestion.py`: asset uploads (Day 20);
 * `backend/agent_gateway/assignment.py`: operator assignment;
 * `backend/agent_gateway/health.py`: health rule and health pass (Day 14);
 * `backend/agent_gateway/recovery.py`: lease recovery (Day 14);
@@ -370,7 +373,9 @@ python -m backend.agent_gateway.maintenance --loop      # until SIGINT/SIGTERM
 
 The scheduler (`backend/agent_gateway/scheduler.py`) adds **no recovery logic**. Each
 pass calls the existing `AgentHealthService.evaluate()` and
-`LeaseRecoveryService.recover()`. Those keep the retry limits, the parent-scan check
+`LeaseRecoveryService.recover()`, and since Day 20 `ScanSettlementService.settle()`, which
+retries failed tasks and closes finished scans
+([asset-inventory.md](asset-inventory.md#how-a-scan-ends)). Those keep the retry limits, the parent-scan check
 (tasks of a finished scan are cancelled, not retried), the task state machine and the
 audit events.
 
@@ -395,7 +400,7 @@ Behaviour:
   * Correctness never depends on the lock: health and recovery lock rows with
     `SKIP LOCKED`, and concurrent schedulers are tested to recover each task exactly
     once.
-* **Steps are isolated.** A failing health step doesn't skip recovery.
+* **Steps are isolated.** A failing step doesn't skip the next one.
   * Recovery isolates failing tasks: a task whose recovery transaction fails is rolled
     back (unchanged, no audit event), counted as `failed`, and skipped for the rest of
     the pass. The other tasks are still recovered, and a later pass retries it.
@@ -414,7 +419,8 @@ Behaviour:
   and DEBUG otherwise:
   * health: evaluated, changed, skipped;
   * recovery: batches, recovered, released, retry_scheduled, exhausted, cancelled,
-    skipped, failed.
+    skipped, failed;
+  * scans: completed, failed, cancelled, retried, skipped, errors.
 
   There are no tenant, task or agent identifiers, names, or exception messages.
 
@@ -454,6 +460,8 @@ remains an alternative.
 | `agent.health_changed` | `agent:<id>` (check-in/heartbeat) or `system:agent-health` | each stored health change | `from_health`, `health`, `reason` |
 | `task.recovered` | `system:lease-recovery` | each recovered task | `recovery_reason`, `outcome`, `previous_agent_id`, `from_status`, old `lease_expires_at` |
 | `task.recovery_exhausted` | `system:lease-recovery` | recovery found no attempts left | same as `task.recovered` |
+| `inventory.recorded` | `agent:<id>` | an accepted table list (Day 20), on the data source | scan and task id, counts of assets, new and missing |
+| `task.retry_scheduled` (cause `automatic_retry`), `scan.failed`, `scan.cancelled`, `scan.completed` | `system:scan-settlement`, or `agent:<id>` for an accepted list | how a scan ends (Day 20) | category and code; `next_retry_at` for retries |
 | `scan.started` | `user:<sub>` | operator scan start | existing Day 8 metadata |
 
 * Each audit row is written in the **same transaction** as the change. If the audit
@@ -491,8 +499,8 @@ remains an alternative.
 * **Heartbeat interval is advisory** (`AGENT_HEARTBEAT_INTERVAL_SECONDS`, 30 s). The
   Core does not reject early or frequent heartbeats; rate limiting belongs at the proxy.
 * **No rate limiting** of agent endpoints; this belongs at the proxy.
-* **No result ingestion.** `completed` records the outcome only; findings upload comes
-  later. Discovery results stay on the agent (see the runtime limitations below).
+* **Only table inventories are ingested** ([asset-inventory.md](asset-inventory.md)).
+  Findings upload comes later.
 
 ## Scanner Agent runtime (Day 15)
 
@@ -512,6 +520,7 @@ Code (`agent/runtime/`):
 | `lease.py` | `LeaseKeeper`: conservative lease renewal and ownership tracking |
 | `handlers.py` | `TaskHandler` protocol, `TaskHandlerRegistry`, cancellation token |
 | `discover.py` | `DiscoverAssetsHandler` on the existing connector registry |
+| `asset_names.py` | makes table names safe before they are sent (Day 20) |
 | `credentials.py` | `SourceMaterialProvider` (fail-closed) and the local provider |
 | `errors.py` | `TaskFailure`, failure categories (mirroring the Core), safe codes |
 | `bootstrap.py`, `__main__.py` | assembly and `python -m agent.runtime` |
@@ -530,7 +539,7 @@ Code (`agent/runtime/`):
 | `DPDPA_AGENT_LEASE_SECONDS` | 300 | lease duration requested on renewal (60–3600) |
 | `DPDPA_AGENT_SHUTDOWN_GRACE_SECONDS` | 30 | how long a running task may finish after a stop signal (0–300) |
 | `DPDPA_AGENT_MAX_ASSETS` | 10000 | discovery bound per task (1–100000) |
-| `DPDPA_AGENT_STATE_DIR` | per-user | existing S3 snapshot store location (Day 6) |
+| `DPDPA_AGENT_STATE_DIR` | none | private, persistent directory for the key of opaque asset names (Day 20); set by the image and the systemd unit |
 
 Configuration errors name the setting, never its value. Files are checked at start-up.
 
@@ -613,13 +622,16 @@ No new connectors were added.
     timeout. It is disposed after every task.
   * Requested schemas must lie within the source's local `schemas` allow-list, else
     `authorization` / `schema_not_allowed`.
-* **S3:** read-only listing.
+* **S3:** the handler can list a bucket, but the pilot does not enable it: the agent refuses
+  S3 tasks with `unsupported_operation` / `source_type_not_enabled` before contacting
+  anything.
   * With `incremental` and a state directory, new/changed/unchanged/removed counts come
     from the existing snapshot store (read-only `plan`).
   * Snapshots are not saved by the runtime, and object contents are never read.
-* **Output:** asset id, kind, container, size, ETag and last-modified only. No rows, no
-  object contents, no credentials. The Core receives only the status. The full result
-  stays in the agent process (`AgentRuntime.last_outcome`), and only counts are logged.
+* **Output:** no rows, no object contents, no credentials. For databases, the Core receives
+  the table names made safe by `asset_names.py`
+  ([what the agent sends](asset-inventory.md#what-the-agent-sends)). The full result stays in
+  the agent process (`AgentRuntime.last_outcome`), and only counts are logged.
 
 ### Source material (credentials)
 
@@ -668,6 +680,9 @@ of the Core's `FailureCategory` values; anything else is sent as `internal`. Cod
 | --------- | --------------- |
 | unknown parameter | `configuration` / `invalid_parameters` |
 | source type without a connector | `unsupported_operation` / `unsupported_source_type` |
+| S3 source (not part of the pilot) | `unsupported_operation` / `source_type_not_enabled` |
+| a table name needs an opaque reference, but there is no usable state directory | `configuration` / `state_dir_required`, `state_dir_unusable` |
+| the Core refused the uploaded result | `internal` / `results_rejected` |
 | source material unavailable | `configuration` / `credentials_<reason>` |
 | schema outside the local allow-list | `authorization` / `schema_not_allowed` |
 | connector error | the connector's category (`connection`, `authentication`, `authorization`, `not_found`, `timeout`, ...) / its cause code |
@@ -708,9 +723,7 @@ period; after that it is abandoned and recovery takes it back. For packaged depl
 
 ### Runtime limitations
 
-* **Results are agent-local.** There is no result-ingestion API. The Core records only
-  `completed` / `failed`, and the runtime never claims central persistence. Discovered
-  assets do not become `data_assets` rows yet.
+* **Only table lists reach the Core** (Day 20). S3 results stay on the agent.
 * **One task at a time** per runtime process. Run more processes (each with its own
   certificate) for parallelism.
 * **No vault integration.** Only the local sources file and environment secrets exist.
@@ -771,7 +784,8 @@ docker compose -f infrastructure/docker/agent.compose.yml ps    # health: health
   `/run/secrets`); the sources file is a read-only bind mount.
 * The container has a read-only root filesystem, all capabilities dropped,
   `no-new-privileges`, no published ports (outbound only), and a 0700 tmpfs for the
-  status file.
+  status file. Its only writable mount is the `agent-state` volume with the key for opaque
+  asset names. Keep and back up that volume.
 * `stop_grace_period: 60s` is longer than the default 30 s shutdown grace, so a running
   task can finish and report.
 * Docker cannot exempt exit codes from a restart policy, so restarts are capped
@@ -799,6 +813,8 @@ sudo systemctl daemon-reload && sudo systemctl enable --now dpdpa-scanner-agent
 * Hardening: `ProtectSystem=strict`, `ProtectHome`, `PrivateTmp`, `PrivateDevices`,
   `NoNewPrivileges`, an empty capability set, `RestrictAddressFamilies`,
   `SystemCallFilter=@system-service` and `UMask=0077`.
+* `StateDirectory=` creates `/var/lib/dpdpa-agent` with the key for opaque asset names.
+  Keep and back up that directory.
 
 ### Deploying the maintenance scheduler
 

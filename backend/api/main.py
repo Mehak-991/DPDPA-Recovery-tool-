@@ -18,9 +18,11 @@ from backend import __version__
 from backend.api.agent_auth import AgentMtlsConfig
 from backend.api.auth import TokenVerifier
 from backend.api.errors import install_error_handling
+from backend.api.limits import BodySizeLimitMiddleware
 from backend.api.routes import router
 from backend.api.v1.agent_channel import router as agent_channel_router
 from backend.api.v1.agents import router as agents_router
+from backend.api.v1.assets import router as assets_router
 from backend.api.v1.routes import router as v1_router
 from backend.common.config import Settings, get_settings
 from backend.common.observability import configure_logging
@@ -91,10 +93,12 @@ def create_app() -> FastAPI:
         redoc_url=None if settings.is_production else "/redoc",
         openapi_url=None if settings.is_production else "/openapi.json",
     )
+    app.add_middleware(BodySizeLimitMiddleware)  # inside the request-id middleware
     install_error_handling(app)
     app.include_router(router)
     app.include_router(v1_router)
     app.include_router(agents_router)
+    app.include_router(assets_router)
     app.include_router(agent_channel_router)
     return app
 

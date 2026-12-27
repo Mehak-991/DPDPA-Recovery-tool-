@@ -5,6 +5,7 @@ have safe permissions (POSIX) and the client certificate is currently valid.
 """
 
 from datetime import datetime
+from typing import Final
 
 from agent.runtime.certificates import check_client_certificate
 from agent.runtime.config import AgentRuntimeConfig
@@ -21,6 +22,10 @@ from agent.runtime.errors import RuntimeConfigurationError
 from agent.runtime.handlers import TaskHandlerRegistry
 from agent.runtime.transport import MtlsTransport, build_tls_context
 
+PILOT_SOURCE_TYPES: Final = frozenset({"postgresql", "mysql"})
+"""Sources whose inventory the Core accepts (Day 20). S3 is not part of the pilot: its
+tasks fail with ``source_type_not_enabled`` before anything is contacted."""
+
 
 def build_handlers(
     config: AgentRuntimeConfig, materials: SourceMaterialProvider
@@ -28,7 +33,12 @@ def build_handlers(
     """The closed set of handlers this agent runs (Day 15: ``discover_assets``)."""
     registry = TaskHandlerRegistry()
     registry.register(
-        DiscoverAssetsHandler(materials, max_assets=config.max_assets, state_dir=config.state_dir)
+        DiscoverAssetsHandler(
+            materials,
+            max_assets=config.max_assets,
+            state_dir=config.state_dir,
+            source_types=PILOT_SOURCE_TYPES,
+        )
     )
     return registry
 

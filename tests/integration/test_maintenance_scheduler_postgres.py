@@ -267,6 +267,7 @@ def test_database_failures_are_reported_and_change_nothing(
     assert sched.last_report.errors == (
         "health:ScanPersistenceError",
         "recovery:ScanPersistenceError",
+        "settlement:ScanPersistenceError",
     )
     assert sched.consecutive_failures == 2 and sched.passes == 2  # kept running
     assert waits[1] > waits[0]  # backing off

@@ -7,7 +7,8 @@ It adds no recovery logic of its own. Every pass calls the existing services:
 :class:`~backend.agent_gateway.health.AgentHealthService` (health) and
 :class:`~backend.agent_gateway.recovery.LeaseRecoveryService` (expired or orphaned
 leases; retry limits, parent-scan checks, state machine and audit events all live
-there).
+there), then :class:`~backend.orchestrator.settlement.ScanSettlementService` (Day 20:
+automatic retries, and closing scans whose tasks are finished).
 
 Behaviour:
 
@@ -17,8 +18,9 @@ Behaviour:
   doesn't get it skips that pass. The lock is held on a dedicated connection and is
   released by the server if that connection or process dies. Correctness never depends
   on it: recovery and health already lock rows with ``SKIP LOCKED``.
-* **Isolated steps.** Health and recovery are separate steps; a failure in one doesn't
-  skip the other. Recovery isolates failing tasks (see ``recovery.py``). Full batches
+* **Isolated steps.** Health, recovery and settlement are separate steps; a failure in one
+  doesn't skip the others. Recovery isolates failing tasks (see ``recovery.py``) and
+  settlement isolates failing scans. Full recovery batches
   are drained up to ``MAINTENANCE_MAX_BATCHES_PER_PASS``.
 * **Never stops on errors.** Any exception is logged by class name only and the next
   pass still runs; after consecutive failed passes the wait doubles up to
@@ -49,6 +51,7 @@ from sqlalchemy.orm import Session
 from backend.agent_gateway.health import AgentHealthService, HealthPassResult, HealthThresholds
 from backend.agent_gateway.recovery import LeaseRecoveryService, RecoveryResult
 from backend.common.config import Settings, get_settings
+from backend.orchestrator.settlement import ScanSettlementService, SettlementResult
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +76,12 @@ class LeaseRecoverer(Protocol):
         limit: int = ...,
         exclude: Collection[uuid.UUID] = ...,
     ) -> RecoveryResult: ...
+
+
+class ScanSettler(Protocol):
+    def settle(
+        self, *, tenant_id: uuid.UUID | None = None, limit: int = ...
+    ) -> SettlementResult: ...
 
 
 def build_services(
@@ -203,8 +212,14 @@ class PassReport:
     recovery_skipped: int = 0
     recovery_failed: int = 0
     errors: tuple[str, ...] = ()
-    """``step:ExceptionClass`` per failed step (``lock``, ``health``, ``recovery``)."""
+    """``step:ExceptionClass`` per failed step (``lock``, ``health``, ``recovery``,
+    ``settlement``)."""
     stopped_early: bool = False
+    settlements: Mapping[str, int] = field(default_factory=dict)
+    """Scans per settlement outcome (``completed``, ``failed``, ``cancelled``,
+    ``retry_scheduled``)."""
+    settlement_skipped: int = 0
+    settlement_failed: int = 0
 
     @property
     def ok(self) -> bool:
@@ -212,7 +227,9 @@ class PassReport:
 
     @property
     def changed(self) -> bool:
-        return bool(self.recovered or (self.health is not None and self.health.changed))
+        return bool(
+            self.recovered or self.settlements or (self.health is not None and self.health.changed)
+        )
 
 
 class SchedulerObserver(Protocol):
@@ -242,6 +259,7 @@ class MaintenanceScheduler:
         lock: PassLock | None = None,
         health: HealthEvaluator | None = None,
         recovery: LeaseRecoverer | None = None,
+        settlement: ScanSettler | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         observer: SchedulerObserver | None = None,
     ) -> None:
@@ -257,8 +275,11 @@ class MaintenanceScheduler:
             )
             health = health or default_health
             recovery = recovery or default_recovery
+            settlement = settlement or ScanSettlementService(session_factory, clock=clock)
         self._health = health
         self._recovery = recovery
+        self._settlement = settlement
+        """``None`` only when health and recovery were injected without it (no step)."""
         self._lock = lock if lock is not None else PostgresAdvisoryLock(engine_of(session_factory))
         self._monotonic = monotonic
         self._running = threading.Lock()
@@ -331,6 +352,12 @@ class MaintenanceScheduler:
                     break
         except Exception as exc:
             errors.append(_error("recovery", exc))
+        settled = SettlementResult()
+        if self._settlement is not None and not self._stop.is_set():
+            try:  # after recovery, so an exhausted task's scan is closed in the same pass
+                settled = self._settlement.settle(limit=self.batch_limit)
+            except Exception as exc:
+                errors.append(_error("settlement", exc))
         return PassReport(
             ran=True,
             health=health,
@@ -341,6 +368,9 @@ class MaintenanceScheduler:
             recovery_failed=failed,
             errors=tuple(errors),
             stopped_early=stopped,
+            settlements=dict(settled.outcomes),
+            settlement_skipped=settled.skipped,
+            settlement_failed=settled.failed,
         )
 
     # ------------------------------------------------------------------ loop
@@ -419,12 +449,15 @@ def _log(report: PassReport) -> None:
         return
     health = report.health
     outcomes = report.outcomes
-    level = logging.INFO if report.changed or report.recovery_failed else logging.DEBUG
+    settlements = report.settlements
+    notable = report.changed or report.recovery_failed or report.settlement_failed
+    level = logging.INFO if notable else logging.DEBUG
     logger.log(
         level,
         "Maintenance pass: health evaluated=%d changed=%d skipped=%d; recovery batches=%d "
         "recovered=%d released=%d retry_scheduled=%d exhausted=%d cancelled=%d "
-        "skipped=%d failed=%d%s",
+        "skipped=%d failed=%d; scans completed=%d failed=%d cancelled=%d retried=%d "
+        "skipped=%d errors=%d%s",
         health.evaluated if health else 0,
         health.changed if health else 0,
         health.skipped_locked if health else 0,
@@ -436,5 +469,11 @@ def _log(report: PassReport) -> None:
         outcomes.get("cancelled", 0),
         report.recovery_skipped,
         report.recovery_failed,
+        settlements.get("completed", 0),
+        settlements.get("failed", 0),
+        settlements.get("cancelled", 0),
+        settlements.get("retry_scheduled", 0),
+        report.settlement_skipped,
+        report.settlement_failed,
         " (stopped early)" if report.stopped_early else "",
     )

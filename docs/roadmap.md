@@ -128,6 +128,22 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   * image digest pinning and scanning;
   * an agent installer or Windows service;
   * a service definition for the API and its mTLS proxy.
+* **Asset inventory pilot (Day 20, done; not deployed to production).**
+  * Agents upload the tables of PostgreSQL and MySQL sources; the Core keeps them with
+    first-seen, last-seen and missing times. Names with recognisable identifiers are replaced
+    on the agent.
+  * Scans complete, fail or are cancelled from their tasks' results, and temporary failures
+    are retried automatically.
+  * `GET /api/v1/data-sources/{id}/assets` (`assets:read`), and `python -m backend.admin` for
+    tenants and data sources.
+  * Request bodies are limited to 1 MiB. Migration `4c1e7a90d2f6`
+    ([asset-inventory.md](asset-inventory.md)).
+
+  Still pending:
+  * S3 inventories and saving S3 snapshots after ingestion;
+  * views, columns, sizes and row counts;
+  * TLS for scanned MySQL sources; agent-to-source binding;
+  * personal-data findings, classification and reports.
 * **Production hardening (Day 19, done; not deployed to production).** Fixes from the
   2026-12-26 audit ([production-configuration.md](production-configuration.md)):
   * unsafe production settings are refused at start-up;
@@ -138,8 +154,8 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   * no API docs in production; `python -m backend.api` runs the server.
 
   No migration. Still pending from the audit: database roles that protect `audit_log`,
-  rate and size limits, agent-to-source binding, TLS for scanned MySQL sources, secret
-  files or a vault, tenant and data-source provisioning, result ingestion.
+  rate limits, agent-to-source binding, TLS for scanned MySQL sources, and secret files or a
+  vault. (Size limits, provisioning and table ingestion came with Day 20.)
 * **Maintenance scheduler (Day 16, done).**
   * `python -m backend.agent_gateway.maintenance --loop` runs health evaluation and
     lease recovery periodically as a standalone process, reusing the Day 14 services.
@@ -161,8 +177,6 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
 
   No Core changes or migration ([agents.md](agents.md#scanner-agent-runtime-day-15)).
   Still pending:
-  * a result-ingestion API (results stay on the agent; discovered assets do not become
-    `data_assets`);
   * a vault-backed `SourceMaterialProvider`;
   * the remaining task types (`extract_metadata`, `sample_data`, `classify`, `store`);
   * saving S3 snapshots after accepted ingestion;

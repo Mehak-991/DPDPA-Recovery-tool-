@@ -114,6 +114,14 @@ class ScanTask(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "completed_at IS NULL OR started_at IS NULL OR completed_at >= started_at",
             name="completed_after_started",
         ),
+        # Day 20: a recorded result belongs to a completed task and is never partial.
+        CheckConstraint(
+            "(result_asset_count IS NULL) = (result_truncated IS NULL)", name="result_complete"
+        ),
+        CheckConstraint(
+            "result_asset_count IS NULL OR (status = 'completed' AND result_asset_count >= 0)",
+            name="result_of_completed_task",
+        ),
     )
 
     tenant_id: Mapped[uuid.UUID] = mapped_column(
@@ -152,6 +160,10 @@ class ScanTask(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     parameters: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, default=dict, server_default="{}"
     )
+    result_asset_count: Mapped[int | None] = mapped_column(Integer)
+    """Assets recorded by a completed ``discover_assets`` task (Day 20); NULL: no result."""
+    result_truncated: Mapped[bool | None] = mapped_column()
+    """Whether the agent stopped at its asset limit, so the inventory is incomplete."""
 
     def __repr__(self) -> str:
         return (

@@ -9,7 +9,8 @@ Lifecycle of one task (:meth:`AgentRuntime.run_once`):
 3. the :class:`LeaseKeeper` confirms the lease and keeps renewing it in the background;
 4. parameters are validated and the handler runs in a worker thread;
 5. the outcome is reported (``completed``, or ``failed`` with a predefined category and
-   short code) **only while the lease is still confirmed**. If ownership was lost
+   short code) **only while the lease is still confirmed**. An outcome with an inventory
+   is uploaded in batches and then confirmed (Day 20). If ownership was lost
    (expired, recovered, cancelled with its scan, agent revoked), the outcome is
    discarded and never reported as success.
 
@@ -27,21 +28,26 @@ heartbeats, loop iterations and state changes. Observer errors never affect the 
 import logging
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any, Final, Protocol
 
 from agent.runtime.core_client import (
+    ASSET_BATCH_SIZE,
     AgentUnauthorized,
+    AssetUpload,
     CoreClient,
     CoreError,
+    CoreRequestRejected,
     CoreUnavailable,
+    TaskConflict,
     TaskInfo,
 )
 from agent.runtime.errors import TaskFailure
 from agent.runtime.handlers import (
     CancelToken,
+    Inventory,
     TaskCancelled,
     TaskContext,
     TaskHandlerRegistry,
@@ -54,6 +60,10 @@ logger = logging.getLogger(__name__)
 
 REPORT_ATTEMPTS: Final = 3
 JOIN_STEP_SECONDS: Final = 0.2
+RESULT_REFUSALS: Final = frozenset(
+    {"results_not_accepted", "asset_count_mismatch", "asset_limit_exceeded"}
+)
+"""409 codes about the result itself: the task is still ours, so its failure is reported."""
 
 
 class RunResult(StrEnum):
@@ -83,6 +93,10 @@ class RuntimeObserver(Protocol):
     def heartbeat(self, ok: bool) -> None: ...
 
     def cycle(self, result: "RunResult") -> None: ...
+
+
+class _ResultRejected(Exception):
+    """The Core refused the result, not the task."""
 
 
 @dataclass
@@ -172,7 +186,7 @@ class AgentRuntime:
         if self.stopping:
             return self._release(task, "shutdown")
         try:
-            self._client.start(task.task_id)
+            started = self._client.start(task.task_id)
         except AgentUnauthorized:
             return self._unauthorized_stop()
         except CoreUnavailable:
@@ -182,7 +196,8 @@ class AgentRuntime:
             return RunResult.ABANDONED
         except CoreError as exc:
             return self._release(task, exc.code or "start_refused")
-        return self._execute(task, handler)
+        # Results must name the attempt they belong to.
+        return self._execute(replace(task, attempt_count=started.task.attempt_count), handler)
 
     def _release(self, task: TaskInfo, why: str) -> RunResult:
         try:
@@ -253,26 +268,79 @@ class AgentRuntime:
 
     def _report(self, task: TaskInfo, keeper: LeaseKeeper, holder: _Holder) -> RunResult:
         error = holder.error
-        if error is None and holder.outcome is not None:
-
-            def send() -> object:
-                return self._client.complete(task.task_id)
-
-            result = RunResult.COMPLETED
-            label = "completed"
-        else:
-            if isinstance(error, TaskFailure):
-                failure = error
+        outcome = holder.outcome
+        if error is None and outcome is not None:
+            try:
+                if outcome.inventory is not None:
+                    problem = self._send_inventory(task, keeper, outcome.inventory)
+                else:
+                    problem = self._send(task, keeper, lambda: self._client.complete(task.task_id))
+            except _ResultRejected:
+                failure = TaskFailure("internal", "results_rejected")
             else:
-                cause = type(error).__name__ if error is not None else "NoOutcome"
-                logger.error("Task %s handler error (%s)", task.task_id, cause)
-                failure = TaskFailure("agent_error", "handler_error", cause_type=cause)
+                if problem is not None:
+                    return problem
+                self.last_outcome = outcome
+                logger.info("Task %s completed %s", task.task_id, dict(outcome.summary))
+                return RunResult.COMPLETED
+        elif isinstance(error, TaskFailure):
+            failure = error
+        else:
+            cause = type(error).__name__ if error is not None else "NoOutcome"
+            logger.error("Task %s handler error (%s)", task.task_id, cause)
+            failure = TaskFailure("agent_error", "handler_error", cause_type=cause)
+        problem = self._send(
+            task,
+            keeper,
+            lambda: self._client.fail(task.task_id, failure.category, failure.code),
+        )
+        if problem is not None:
+            return problem
+        logger.info("Task %s failed:%s:%s", task.task_id, failure.category, failure.code)
+        return RunResult.FAILED
 
-            def send() -> object:
-                return self._client.fail(task.task_id, failure.category, failure.code)
+    def _send_inventory(
+        self, task: TaskInfo, keeper: LeaseKeeper, inventory: Inventory
+    ) -> RunResult | None:
+        """Upload the assets, then confirm them. Batches are safe to repeat, and nothing
+        reaches the Core's inventory before the confirmation."""
+        assets, attempt = inventory.assets, task.attempt_count
+        for first in range(0, len(assets), ASSET_BATCH_SIZE):
+            if self._grace_exceeded():
+                logger.warning("Abandoned task %s while uploading", task.task_id)
+                return RunResult.ABANDONED
+            batch = assets[first : first + ASSET_BATCH_SIZE]
 
-            result = RunResult.FAILED
-            label = f"failed:{failure.category}:{failure.code}"
+            def upload(batch: Sequence[AssetUpload] = batch) -> object:
+                self._client.send_assets(task.task_id, attempt, batch)
+                return None
+
+            problem = self._send(task, keeper, upload, is_result=True)
+            if problem is not None:
+                return problem
+        return self._send(
+            task,
+            keeper,
+            lambda: self._client.complete_assets(
+                task.task_id, attempt, len(assets), inventory.truncated
+            ),
+            is_result=True,
+        )
+
+    def _send(
+        self,
+        task: TaskInfo,
+        keeper: LeaseKeeper,
+        send: Callable[[], object],
+        *,
+        is_result: bool = False,
+    ) -> RunResult | None:
+        """One report, repeated while the Core is unavailable. ``None`` once confirmed,
+        otherwise how the task ended for this agent.
+
+        Raises:
+            _ResultRejected: (``is_result``) the Core refused the result itself.
+        """
         for attempt in range(1, REPORT_ATTEMPTS + 1):
             if not keeper.owned():
                 return self._after_loss(keeper)
@@ -286,18 +354,18 @@ class AgentRuntime:
                     time.sleep(min(self._report_retry * attempt, 5.0))
                 continue
             except CoreError as exc:  # TaskGone, TaskConflict, rejected, protocol
+                code = exc.code or type(exc).__name__
+                if is_result and (
+                    isinstance(exc, CoreRequestRejected)
+                    or (isinstance(exc, TaskConflict) and exc.code in RESULT_REFUSALS)
+                ):
+                    logger.error("Core refused the result of task %s (%s)", task.task_id, code)
+                    raise _ResultRejected from None
                 logger.warning(
-                    "Core refused the report for task %s (%s); not reported",
-                    task.task_id,
-                    exc.code or type(exc).__name__,
+                    "Core refused the report for task %s (%s); not reported", task.task_id, code
                 )
                 return RunResult.UNREPORTED
-            if holder.outcome is not None and result is RunResult.COMPLETED:
-                self.last_outcome = holder.outcome
-                logger.info("Task %s %s %s", task.task_id, label, dict(holder.outcome.summary))
-            else:
-                logger.info("Task %s %s", task.task_id, label)
-            return result
+            return None
         logger.warning("Task %s outcome could not be reported (Core unavailable)", task.task_id)
         return RunResult.UNREPORTED
 

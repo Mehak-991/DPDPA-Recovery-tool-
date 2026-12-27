@@ -7,7 +7,7 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 19, production configuration hardening (not deployed to production). PostgreSQL/Redis services,
+> **Status:** Day 20, asset inventory pilot (not deployed to production). PostgreSQL/Redis services,
 > schema and migrations exist. The Core manages scan lifecycles and persistent scan
 > tasks (claiming, retries, audit; no execution yet), creates and cancels a scan's tasks
 > atomically, and exposes them through an OIDC/JWT-authenticated, tenant-isolated REST
@@ -22,8 +22,10 @@ principal rights requests, retention, and breach response.
 > whose lease expired or whose agent was revoked or deactivated, within the existing
 > retry limits. The Scanner Agent runtime (`python -m agent.runtime`) pulls tasks over
 > mTLS, confirms start and lease before executing, and runs `discover_assets` against
-> PostgreSQL, MySQL and S3. Credentials are resolved locally and fail closed. Results
-> stay on the agent; there is no result ingestion yet.
+> PostgreSQL and MySQL. Credentials are resolved locally and fail closed. The Core keeps an
+> inventory of the discovered tables, closes and retries scans, and serves the inventory to
+> operators; personal-data findings are not ingested yet
+> ([docs/asset-inventory.md](docs/asset-inventory.md)).
 > Both the agent and the scheduler ship as non-root container images, compose services
 > and hardened systemd units. They check their configuration, certificates, file
 > permissions and database at start-up, use clear exit codes, write JSON logs, and keep
@@ -121,6 +123,7 @@ Runs **inside the client's environment**.
 ```
 .
 ├── backend/              # Central Discovery Core (Python package)
+│   ├── admin/            #   command line for tenants and data sources
 │   ├── api/              #   FastAPI app (main.py), auth, errors, v1 scan/task/agent routes
 │   ├── agent_registry/   #   agent identities: certificates, lifecycle, mTLS authenticator
 │   ├── agent_gateway/    #   agent check-in/heartbeat/tasks, health, lease recovery, scheduler
@@ -155,7 +158,7 @@ Runs **inside the client's environment**.
 │                         # week1-demo-note.md, roadmap.md, s3-connector.md,
 │                         # connector-architecture.md, scan-orchestrator.md, scan-tasks.md,
 │                         # scan-task-coordination.md, api.md, agent-registry.md,
-│                         # agents.md
+│                         # agents.md, asset-inventory.md
 ├── scripts/
 ├── docker-compose.yml    # Local PostgreSQL 18 + Redis 8 (+ optional MySQL test source)
 ├── alembic.ini           # Alembic config (DB URL comes from settings, not this file)
@@ -271,8 +274,10 @@ uv run pytest -m integration         # integration tests (needs: docker compose 
 ```
 
 Integration tests create and use a separate throwaway database, `discovery_test`, built from
-the Alembic migrations. They never touch the `discovery` database. Override the target
-with `TEST_DATABASE_URL` if needed.
+the Alembic migrations. They never touch the `discovery` database. It is created on the server
+of `DATABASE_URL`; to use another server, set the environment variable `TEST_DATABASE_URL`
+(it is not read from `.env`). The tests drop and recreate this database, so they refuse any
+name that does not end with `_test`.
 
 MySQL sampler integration tests need the optional MySQL test source (profile
 `test-sources`) and `TEST_MYSQL_URL`; they are skipped otherwise. See

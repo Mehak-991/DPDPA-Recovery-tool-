@@ -141,3 +141,30 @@ class TaskLeaseExpiredError(InvalidTaskTransitionError):
     fail, extend and repeat claims are refused. Expiry never implies completion."""
 
     code = "task_lease_expired"
+
+
+# --------------------------------------------------------------------------- results
+
+
+class ResultsNotAcceptedError(InvalidTaskTransitionError):
+    """The task cannot take an asset inventory (task type or data source type)."""
+
+    code = "results_not_accepted"
+
+
+class StaleAttemptError(InvalidTaskTransitionError):
+    """The request belongs to another attempt of the task than the current one."""
+
+    code = "stale_attempt"
+
+
+class AssetCountMismatchError(InvalidTaskTransitionError):
+    """The declared number of assets is not the number the Core received."""
+
+    code = "asset_count_mismatch"
+
+
+class AssetLimitExceededError(InvalidTaskTransitionError):
+    """The task uploaded more assets than one result may contain."""
+
+    code = "asset_limit_exceeded"

@@ -18,7 +18,8 @@ tenants ──┬──< data_sources ──┬──< data_assets ──< field
 | `tenants`      | Organisation (Data Fiduciary)                          | `name` unique                                                     |
 | `data_sources` | A system to scan (DB, bucket, file share, SaaS)        | unique `(tenant_id, name)`; `vault_ref` is a *reference*, never a credential |
 | `scans`        | One Scanner Agent run against a source                 | `status` ∈ pending/running/completed/failed/cancelled; `completed_at >= started_at` |
-| `data_assets`  | Table / view / collection / file / object in a source  | unique `(source_id, path)`; `encrypted_at_rest`/`public_access` NULL = unknown |
+| `data_assets`  | Table / view / collection / file / object in a source  | unique `(source_id, path)`; `encrypted_at_rest`/`public_access` NULL = unknown; `missing_since` set when no longer found (Day 20) |
+| `discovery_staging` | Assets uploaded by a running discovery, until accepted (Day 20) | primary key `(task_id, attempt, path)`; emptied on acceptance or by the scheduler |
 | `fields`       | Column, key or JSON path in an asset (structure only)  | —                                                                 |
 | `findings`     | Personal-data category detected in a field             | **unique `(field_id, category)`**; `0 ≤ confidence ≤ 1`; `match_count ≤ sample_size` |
 | `audit_log`    | Append-only audit trail                                | see below                                                         |
@@ -42,6 +43,8 @@ Conventions:
   (e.g. `XXXX-XXXX-1234`). The database cannot check that a value is masked; this is
   the responsibility of the agent's masking code and its tests.
 - `audit_log.metadata` must not contain raw personal data.
+- `data_assets.path` holds table names. The agent replaces names that contain a recognisable
+  personal identifier ([asset-inventory.md](asset-inventory.md#what-the-agent-sends)).
 - Database credentials are never stored in tables. Connection strings come from the
   environment (`DATABASE_URL`) and source credentials stay in the client's vault.
 

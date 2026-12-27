@@ -1,4 +1,4 @@
-"""Typed client for the Core's agent API (``/api/v1/agent``, Days 13-14).
+"""Typed client for the Core's agent API (``/api/v1/agent``, Days 13-14 and 20).
 
 The agent is identified only by its mTLS client certificate; no request carries an
 agent id or tenant id. Responses are parsed strictly. Error responses become typed
@@ -22,7 +22,7 @@ Status             Meaning for the agent                                  Except
 import json
 import re
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Final
@@ -31,6 +31,8 @@ from agent.runtime.errors import FAILURE_CATEGORIES, safe_code
 from agent.runtime.transport import MAX_RESPONSE_BYTES, Transport, TransportError
 
 API: Final = "/api/v1/agent"
+ASSET_BATCH_SIZE: Final = 500
+"""The Core's limit per upload."""
 _ERROR_CODE_RE: Final = re.compile(r"[a-z][a-z0-9_]{0,63}", re.ASCII)
 _SOURCE_TYPE_RE: Final = re.compile(r"[a-z0-9_]{1,50}", re.ASCII)
 
@@ -88,6 +90,25 @@ class TaskInfo:
 class TaskAction:
     task: TaskInfo
     changed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AssetUpload:
+    """Metadata of one asset, as sent to the Core. ``path`` must be safe
+    (:mod:`agent.runtime.asset_names`)."""
+
+    path: str = field(repr=False)
+    asset_type: str
+    size_bytes: int | None = None
+    source_modified_at: datetime | None = None
+
+    def body(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"path": self.path, "asset_type": self.asset_type}
+        if self.size_bytes is not None:
+            data["size_bytes"] = self.size_bytes
+        if self.source_modified_at is not None:
+            data["source_modified_at"] = self.source_modified_at.isoformat()
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,6 +265,24 @@ class CoreClient:
 
     def complete(self, task_id: uuid.UUID) -> TaskAction:
         return self._action(f"/tasks/{task_id}/status", {"status": "completed"})
+
+    def send_assets(self, task_id: uuid.UUID, attempt: int, assets: Sequence[AssetUpload]) -> None:
+        """Upload one batch of discovered assets (at most :data:`ASSET_BATCH_SIZE`)."""
+        data = self._call(
+            f"/tasks/{task_id}/assets",
+            {"attempt": attempt, "assets": [a.body() for a in assets]},
+        )
+        if not isinstance(data, dict) or data.get("received") != len(assets):
+            raise CoreProtocolError("invalid asset upload response")
+
+    def complete_assets(
+        self, task_id: uuid.UUID, attempt: int, asset_count: int, truncated: bool
+    ) -> TaskAction:
+        """Confirm the uploaded assets as the task's complete result."""
+        return self._action(
+            f"/tasks/{task_id}/assets/complete",
+            {"attempt": attempt, "asset_count": asset_count, "truncated": truncated},
+        )
 
     def fail(self, task_id: uuid.UUID, category: str, code: str | None) -> TaskAction:
         if category not in FAILURE_CATEGORIES:

@@ -19,7 +19,9 @@ Variable                               Meaning
 ``DPDPA_AGENT_SHUTDOWN_GRACE_SECONDS``  Time a running task may finish on shutdown,
                                        0-300 (default 30)
 ``DPDPA_AGENT_MAX_ASSETS``             Discovery cap per task, 1-100000 (default 10000)
-``DPDPA_AGENT_STATE_DIR``              Existing S3 snapshot store location (optional)
+``DPDPA_AGENT_STATE_DIR``              Private, persistent directory: the key for opaque
+                                       asset names (Day 20) and S3 snapshots. Without it a
+                                       source that needs an opaque name fails closed
 ``DPDPA_AGENT_STATUS_FILE``            Status file for ``--health-check`` (optional; its
                                        directory must exist; Day 17)
 ``DPDPA_AGENT_LOG_FORMAT``             ``text`` (default) or ``json`` (Day 17)

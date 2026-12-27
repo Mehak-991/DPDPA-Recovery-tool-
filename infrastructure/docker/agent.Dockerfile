@@ -27,7 +27,7 @@ FROM ${PYTHON_IMAGE}
 RUN groupadd --system --gid 10001 dpdpa \
  && useradd --system --uid 10001 --gid dpdpa --no-create-home --home-dir /nonexistent \
         --shell /usr/sbin/nologin dpdpa \
- && install -d -o dpdpa -g dpdpa -m 0700 /run/dpdpa
+ && install -d -o dpdpa -g dpdpa -m 0700 /run/dpdpa /var/lib/dpdpa-agent
 COPY --from=build /opt/dpdpa/.venv /opt/dpdpa/.venv
 COPY agent /opt/dpdpa/agent
 ENV PATH=/opt/dpdpa/.venv/bin:$PATH \
@@ -35,6 +35,7 @@ ENV PATH=/opt/dpdpa/.venv/bin:$PATH \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     DPDPA_AGENT_STATUS_FILE=/run/dpdpa/agent-status.json \
+    DPDPA_AGENT_STATE_DIR=/var/lib/dpdpa-agent \
     DPDPA_AGENT_LOG_FORMAT=json
 WORKDIR /opt/dpdpa
 USER 10001:10001

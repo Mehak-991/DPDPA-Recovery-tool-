@@ -161,7 +161,14 @@ def test_agent_compose_mounts_secrets_read_only_and_holds_none() -> None:
     assert all(secret["file"].startswith("${") for secret in data["secrets"].values())
     assert agent["read_only"] is True and agent["cap_drop"] == ["ALL"]
     assert agent["security_opt"] == ["no-new-privileges:true"]
-    assert all(volume["read_only"] is True for volume in agent["volumes"])
+    # Every file mounted from the host is read-only. The only writable mount is the named
+    # volume for the agent's private state (Day 20).
+    binds = [v for v in agent["volumes"] if v["type"] == "bind"]
+    assert binds and all(volume["read_only"] is True for volume in binds)
+    assert [v for v in agent["volumes"] if v["type"] != "bind"] == [
+        {"type": "volume", "source": "agent-state", "target": "/var/lib/dpdpa-agent"}
+    ]
+    assert agent["environment"]["DPDPA_AGENT_STATE_DIR"] == "/var/lib/dpdpa-agent"
     assert "ports" not in agent  # outbound only
     env = agent["environment"]
     assert env["DPDPA_AGENT_CLIENT_KEY"] == "/run/secrets/client_key"
@@ -182,6 +189,9 @@ def test_agent_unit_is_hardened_and_does_not_restart_on_fatal_codes() -> None:
     assert "client.key:/etc/dpdpa/agent/client.key" in service["LoadCredential"]
     assert "DPDPA_AGENT_CLIENT_KEY=%d/client.key" in service["Environment"]
     assert int(service["TimeoutStopSec"][0]) > 30  # the default shutdown grace
+    assert service["StateDirectory"] == ["dpdpa-agent"]  # persistent, private (Day 20)
+    assert service["StateDirectoryMode"] == ["0700"]
+    assert "DPDPA_AGENT_STATE_DIR=%S/dpdpa-agent" in service["Environment"]
 
 
 def test_scheduler_unit_restarts_on_database_not_ready_only() -> None:

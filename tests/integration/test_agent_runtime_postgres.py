@@ -271,7 +271,7 @@ def test_full_lifecycle_discovers_postgres_assets_and_reports_completion(
         f"{synthetic_schema}.customers",
         f"{synthetic_schema}.orders",
     ]
-    # Metadata only: no row content anywhere, and nothing beyond the status went to Core.
+    # Metadata only: no row content anywhere, and no asset names in the audit log.
     assert PII_SENTINEL not in repr(outcome.result)
     stored = audit_text(factory, org.tenant_id)
     assert PII_SENTINEL not in stored

@@ -31,6 +31,7 @@ services:
       DPDPA_AGENT_CA_BUNDLE: /run/secrets/ca_bundle
       DPDPA_AGENT_SOURCES_FILE: /etc/dpdpa/sources.json
       DPDPA_AGENT_STATUS_FILE: /run/dpdpa/agent-status.json
+      DPDPA_AGENT_STATE_DIR: /var/lib/dpdpa-agent
       DPDPA_AGENT_LOG_FORMAT: json
     secrets:
       - client_cert
@@ -41,6 +42,11 @@ services:
         source: ${DPDPA_AGENT_SOURCES_FILE_PATH:?set DPDPA_AGENT_SOURCES_FILE_PATH}
         target: /etc/dpdpa/sources.json
         read_only: true
+      # The key for opaque asset names (Day 20). Keep it across upgrades: with a new key,
+      # assets whose name was replaced are reported as missing and new.
+      - type: volume
+        source: agent-state
+        target: /var/lib/dpdpa-agent
     read_only: true
     tmpfs:
       - /run/dpdpa:mode=0700,uid=10001,gid=10001
@@ -50,6 +56,9 @@ services:
     # Longer than DPDPA_AGENT_SHUTDOWN_GRACE_SECONDS (default 30), so a running task can
     # finish and report before Docker sends SIGKILL.
     stop_grace_period: 60s
+
+volumes:
+  agent-state:
 
 secrets:
   client_cert:
