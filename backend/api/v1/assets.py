@@ -10,11 +10,12 @@ import uuid
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Query, status
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.api.auth import SCOPE_ASSETS_READ, Principal, require_scope
 from backend.api.errors import ApiError, ErrorResponse
+from backend.api.v1.schemas import UtcDatetime
 from backend.orchestrator.task_service import ScanTaskService
 from backend.store import asset_repository
 from backend.store.asset_repository import ASSET_PATH_PATTERN, LatestInventory
@@ -53,10 +54,10 @@ class AssetResponse(BaseModel):
     path: str
     asset_type: AssetType
     size_bytes: int | None
-    source_modified_at: AwareDatetime | None
-    first_recorded_at: AwareDatetime
-    last_seen_at: AwareDatetime | None
-    missing_since: AwareDatetime | None = Field(
+    source_modified_at: UtcDatetime | None
+    first_recorded_at: UtcDatetime
+    last_seen_at: UtcDatetime | None
+    missing_since: UtcDatetime | None = Field(
         description="Set when a later complete discovery no longer listed the asset."
     )
 
@@ -79,7 +80,7 @@ class LatestInventoryResponse(BaseModel):
     agent was allowed to list."""
 
     scan_id: uuid.UUID
-    completed_at: AwareDatetime
+    completed_at: UtcDatetime
     asset_count: int
     truncated: bool
 

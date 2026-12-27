@@ -9,8 +9,10 @@
 """
 
 import uuid
+from datetime import UTC, datetime
+from typing import Annotated
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, AwareDatetime, BaseModel, ConfigDict, Field
 
 from backend.orchestrator.coordinator import CoordinatedScanView
 from backend.orchestrator.service import ScanStatusView
@@ -22,6 +24,15 @@ _SOURCE_ID = "1f4b2c6d-8e9a-4b3c-9d7e-5a6b7c8d9e0f"
 _TASK_ID = "c3a9e2f1-6b4d-4e8a-8f2c-1d0e9b7a6c55"
 _TS = "2026-12-16T09:30:00Z"
 _AGENT_ID = "5b7e2f90-3c1d-4a8e-b6f4-9d2c0e1a7b33"
+
+
+def _to_utc(value: datetime) -> datetime:
+    return value.astimezone(UTC)
+
+
+# Every timestamp in a response. PostgreSQL returns ``timestamptz`` in the session's time
+# zone, which is the server's own unless set; clients always get UTC.
+UtcDatetime = Annotated[AwareDatetime, AfterValidator(_to_utc)]
 
 
 class RequestModel(BaseModel):
@@ -78,9 +89,9 @@ class ScanResponse(BaseModel):
     source_id: uuid.UUID
     source_type: str
     status: ScanStatus
-    created_at: AwareDatetime
-    started_at: AwareDatetime | None
-    completed_at: AwareDatetime | None
+    created_at: UtcDatetime
+    started_at: UtcDatetime | None
+    completed_at: UtcDatetime | None
     failure_category: FailureCategory | None = Field(
         description="Enumerated failure category of a failed scan; never free text."
     )
@@ -206,13 +217,13 @@ class TaskResponse(BaseModel):
     attempt_count: int
     max_attempts: int
     retry_eligible: bool
-    created_at: AwareDatetime
-    updated_at: AwareDatetime
-    claimed_at: AwareDatetime | None
-    started_at: AwareDatetime | None
-    completed_at: AwareDatetime | None
-    next_retry_at: AwareDatetime | None
-    lease_expires_at: AwareDatetime | None = Field(
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+    claimed_at: UtcDatetime | None
+    started_at: UtcDatetime | None
+    completed_at: UtcDatetime | None
+    next_retry_at: UtcDatetime | None
+    lease_expires_at: UtcDatetime | None = Field(
         description="End of the holding agent's lease (claimed or running tasks only)."
     )
     failure_category: FailureCategory | None

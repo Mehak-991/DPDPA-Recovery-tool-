@@ -24,7 +24,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Path, Query, Response, status
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.agent_gateway.health import HealthThresholds, evaluate_health
@@ -38,7 +38,7 @@ from backend.api.auth import (
     require_scope,
 )
 from backend.api.errors import ErrorResponse
-from backend.api.v1.schemas import PageInfo
+from backend.api.v1.schemas import PageInfo, UtcDatetime
 from backend.common.config import get_settings
 from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, MAX_OFFSET, MAX_PAGE_SIZE
 from backend.store.database import get_session_factory
@@ -147,21 +147,21 @@ class AgentResponse(BaseModel):
     operational_status: AgentOperationalStatus
     cert_fingerprint_sha256: str = Field(description="SHA-256 of the DER certificate.")
     cert_serial: str
-    cert_not_before: AwareDatetime
-    cert_not_after: AwareDatetime
-    registered_at: AwareDatetime
-    approved_at: AwareDatetime | None
-    activated_at: AwareDatetime | None
-    deactivated_at: AwareDatetime | None
-    revoked_at: AwareDatetime | None
+    cert_not_before: UtcDatetime
+    cert_not_after: UtcDatetime
+    registered_at: UtcDatetime
+    approved_at: UtcDatetime | None
+    activated_at: UtcDatetime | None
+    deactivated_at: UtcDatetime | None
+    revoked_at: UtcDatetime | None
     revocation_reason: AgentRevocationReason | None
-    last_seen_at: AwareDatetime | None
+    last_seen_at: UtcDatetime | None
     health: AgentHealth = Field(
         description="Operational health computed now from server-side last_seen_at."
     )
     health_reason: AgentHealthReason
-    created_at: AwareDatetime
-    updated_at: AwareDatetime
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
 
     @classmethod
     def from_view(

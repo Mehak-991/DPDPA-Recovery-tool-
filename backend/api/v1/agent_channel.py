@@ -32,7 +32,7 @@ from backend.agent_gateway.ingestion import (
 from backend.agent_registry.authentication import AgentPrincipal
 from backend.api.agent_auth import get_agent_principal
 from backend.api.errors import ErrorResponse
-from backend.api.v1.schemas import PageInfo
+from backend.api.v1.schemas import PageInfo, UtcDatetime
 from backend.common.config import get_settings
 from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, MAX_OFFSET, MAX_PAGE_SIZE
 from backend.orchestrator.settlement import ScanSettlementService
@@ -211,9 +211,9 @@ class CheckInResponse(BaseModel):
     name: str
     registration_status: AgentRegistrationStatus
     operational_status: AgentOperationalStatus
-    cert_not_after: AwareDatetime
-    last_seen_at: AwareDatetime
-    server_time: AwareDatetime
+    cert_not_after: UtcDatetime
+    last_seen_at: UtcDatetime
+    server_time: UtcDatetime
     heartbeat_interval_seconds: int
 
     @classmethod
@@ -234,7 +234,7 @@ class HeartbeatResponse(BaseModel):
     model_config = ConfigDict(json_schema_extra={"examples": [{"ack": True, "server_time": _TS}]})
 
     ack: Literal[True] = True
-    server_time: AwareDatetime
+    server_time: UtcDatetime
 
 
 class AgentTaskResponse(BaseModel):
@@ -285,13 +285,13 @@ class AgentTaskResponse(BaseModel):
     retry_eligible: bool
     held: bool = Field(description="Claimed or running by this agent.")
     reserved: bool = Field(description="Pending and reserved for this agent.")
-    created_at: AwareDatetime
-    updated_at: AwareDatetime
-    claimed_at: AwareDatetime | None
-    started_at: AwareDatetime | None
-    completed_at: AwareDatetime | None
-    next_retry_at: AwareDatetime | None
-    lease_expires_at: AwareDatetime | None = Field(
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+    claimed_at: UtcDatetime | None
+    started_at: UtcDatetime | None
+    completed_at: UtcDatetime | None
+    next_retry_at: UtcDatetime | None
+    lease_expires_at: UtcDatetime | None = Field(
         description="End of the holder's lease (claimed or running tasks only)."
     )
     failure_category: FailureCategory | None

@@ -276,7 +276,7 @@ uv run pytest -m integration         # integration tests (needs: docker compose 
 Integration tests create and use a separate throwaway database, `discovery_test`, built from
 the Alembic migrations. They never touch the `discovery` database. It is created on the server
 of `DATABASE_URL`; to use another server, set the environment variable `TEST_DATABASE_URL`
-(it is not read from `.env`). The tests drop and recreate this database, so they refuse any
+(it is not read from `.env`). Its login needs `CREATEDB`, but should not be a superuser. The tests drop and recreate this database, so they refuse any
 name that does not end with `_test`.
 
 MySQL sampler integration tests need the optional MySQL test source (profile
