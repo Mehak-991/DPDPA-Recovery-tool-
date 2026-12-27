@@ -5,7 +5,12 @@ wrappers around the existing orchestrator services and the Day 10
 `ScanTaskCoordinator`: they hold no business logic and never access repositories
 directly.
 
-The interactive OpenAPI docs are served at `/docs`, and the schema at `/openapi.json`.
+The interactive OpenAPI docs are served at `/docs`, and the schema at `/openapi.json`,
+except in production (`APP_ENV=production`), where both answer 404.
+
+`GET /health` and `GET /ready` report on the database and need no authentication
+([production-configuration.md](production-configuration.md#health-and-readiness)). Since
+Day 19, `/health` answers `503` when the database is unreachable.
 
 Day 12 adds the **agent administration** endpoints (`/api/v1/agents`, see
 [Agents](#agents) and [agent-registry.md](agent-registry.md)). They are for human
@@ -36,9 +41,9 @@ so on). The Core only *verifies* tokens; it never issues them or stores credenti
 
 | Setting (env) | Meaning |
 | ------------- | ------- |
-| `AUTH_ISSUER` | Expected `iss` (required) |
+| `AUTH_ISSUER` | Expected `iss` (required; `https://` in production) |
 | `AUTH_AUDIENCE` | Expected `aud` (required) |
-| `AUTH_JWKS_URL` | Provider's JWKS endpoint (keys cached for 5 minutes), **or** |
+| `AUTH_JWKS_URL` | Provider's JWKS endpoint (keys cached for 5 minutes; `https://` in production), **or** |
 | `AUTH_PUBLIC_KEY` | One PEM public key |
 | `AUTH_ALGORITHMS` | Default `["RS256"]`; only asymmetric algorithms are allowed |
 | `AUTH_TENANT_CLAIM` | Claim holding the tenant UUID (default `tenant_id`) |

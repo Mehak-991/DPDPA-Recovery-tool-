@@ -97,6 +97,16 @@ def test_core_image_contains_no_agent_code() -> None:
     assert final["CMD"] == '["python", "-m", "backend.agent_gateway.maintenance", "--loop"]'
 
 
+def test_core_image_defaults_are_production_safe() -> None:
+    env = " ".join(args for word, args in instructions(CORE_DOCKERFILE) if word == "ENV").split()
+    assert "APP_ENV=production" in env
+    assert "UVICORN_PROXY_HEADERS=false" in env
+    assert "APP_ENV=production" in unit(SCHEDULER_UNIT)["Service"]["Environment"]
+    # The development stack opts out visibly, rather than the image being lax.
+    scheduler = compose(REPO / "docker-compose.yml")["services"]["maintenance-scheduler"]
+    assert scheduler["environment"]["APP_ENV"] == "${APP_ENV:-development}"
+
+
 def test_build_context_excludes_secrets_and_everything_unneeded() -> None:
     lines = [
         ln.strip()

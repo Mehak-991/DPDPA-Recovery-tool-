@@ -1,14 +1,18 @@
 """Application settings loaded from environment variables / a local .env file.
 
 No credentials are defined here: connection strings must come from the environment.
+Unsafe values are refused when the settings load (:mod:`backend.common.production`);
+validation errors never include the rejected values, which may be credentials.
 """
 
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
-from pydantic import Field, model_validator
+from pydantic import Field, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+from backend.common.production import UnsafeConfigurationError, unsafe_settings
 
 
 class Settings(BaseSettings):
@@ -16,13 +20,18 @@ class Settings(BaseSettings):
         env_file=".env",
         env_file_encoding="utf-8",
         extra="ignore",
+        # Without this, a failed start prints every setting, DATABASE_URL included.
+        hide_input_in_errors=True,
     )
 
     app_name: str = "DPDPA Discovery"
-    app_env: str = "development"
+    app_env: Literal["development", "test", "production"] = "development"
+    """``production`` turns on the strict checks and turns off the API docs. Any other
+    spelling is refused, so a typo cannot silently disable them."""
     debug: bool = False
     api_v1_prefix: str = "/v1"
     log_level: str = "INFO"
+    """Log level of every Core service: the API and the maintenance scheduler."""
     max_sample_rows: int = 1000
 
     # Secrets / connection strings: no defaults, supplied via environment only.
@@ -50,6 +59,11 @@ class Settings(BaseSettings):
     """Allowed signing algorithms; only asymmetric ones are accepted."""
     auth_tenant_claim: str = "tenant_id"
     auth_leeway_seconds: int = 30
+
+    # Proxies whose X-Forwarded-For / X-Forwarded-Proto the API server may believe, as
+    # comma-separated addresses or CIDRs. Empty (the default) means none. uvicorn reads
+    # the same variable. Agent endpoints refuse forwarded requests regardless.
+    forwarded_allow_ips: str = ""
 
     # Scanner Agent authentication: mutual TLS terminated by a trusted reverse proxy,
     # which forwards the verified client certificate in a header. The headers are
@@ -88,12 +102,32 @@ class Settings(BaseSettings):
 
     # Service operation (Day 17).
     log_format: Literal["text", "json"] = "text"
-    """Log line format of standalone Core services (the maintenance scheduler)."""
+    """Log line format of every Core service: the API and the maintenance scheduler."""
     maintenance_status_file: Path | None = None
     """Status file written by ``--loop`` and read by ``--health-check`` (its directory
     must exist). Unset: no status file."""
     maintenance_startup_timeout_seconds: int = Field(default=60, ge=0, le=600)
     """How long ``--loop`` waits for PostgreSQL at start-up before exiting with code 4."""
+
+    @field_validator("app_env", mode="before")
+    @classmethod
+    def _normalized_app_env(cls, value: Any) -> Any:
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @property
+    def is_production(self) -> bool:
+        return self.app_env == "production"
+
+    @property
+    def forwarded_allow_ips_list(self) -> list[str]:
+        return [entry.strip() for entry in self.forwarded_allow_ips.split(",") if entry.strip()]
+
+    @model_validator(mode="after")
+    def _refuse_unsafe_configuration(self) -> Self:
+        problems = unsafe_settings(self)
+        if problems:
+            raise UnsafeConfigurationError(problems)
+        return self
 
     @model_validator(mode="after")
     def _maintenance_backoff_bound(self) -> Self:
@@ -118,3 +152,18 @@ class Settings(BaseSettings):
 @lru_cache
 def get_settings() -> Settings:
     return Settings()
+
+
+def describe_settings_error(exc: ValidationError) -> str:
+    """One safe line for the operator: setting names and fixed messages, never values."""
+    parts: set[str] = set()
+    fields: set[str] = set()
+    for error in exc.errors(include_input=False, include_url=False):
+        cause = error.get("ctx", {}).get("error")
+        if isinstance(cause, UnsafeConfigurationError):
+            parts.update(cause.problems)
+        else:
+            fields.add(".".join(str(p) for p in error["loc"]) or "settings")
+    if fields:
+        parts.add(f"invalid setting(s): {', '.join(sorted(fields))}")
+    return "configuration error: " + "; ".join(sorted(parts))

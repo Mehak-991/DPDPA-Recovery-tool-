@@ -45,7 +45,7 @@ from backend.agent_gateway.preflight import DatabaseNotReady, wait_for_database
 from backend.agent_gateway.recovery import DEFAULT_BATCH_LIMIT, RecoveryResult
 from backend.agent_gateway.scheduler import MaintenanceScheduler, build_services, engine_of
 from backend.agent_gateway.scheduler_status import SERVICE, SchedulerStatus, health_check
-from backend.common.config import Settings, get_settings
+from backend.common.config import Settings, describe_settings_error, get_settings
 from backend.common.observability import configure_logging
 from backend.orchestrator.errors import ScanPersistenceError
 
@@ -84,10 +84,7 @@ def _settings() -> Settings | None:
     try:
         return get_settings()
     except ValidationError as exc:
-        fields = sorted(
-            {".".join(str(p) for p in error["loc"]) or "settings" for error in exc.errors()}
-        )
-        print(f"configuration error: invalid setting(s): {', '.join(fields)}")
+        print(describe_settings_error(exc))
         return None
 
 

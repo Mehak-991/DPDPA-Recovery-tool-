@@ -4,10 +4,16 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.pool import NullPool
 
 from backend.common.config import Settings
 from backend.store import database
-from backend.store.database import DatabaseNotConfiguredError, build_engine, get_db
+from backend.store.database import (
+    DatabaseNotConfiguredError,
+    build_engine,
+    build_probe_engine,
+    get_db,
+)
 
 # Unroutable TEST-NET-1 address: proves nothing below ever opens a connection.
 UNREACHABLE_URL = "postgresql+psycopg://user:placeholder@192.0.2.1:5432/nowhere"
@@ -43,12 +49,24 @@ def test_engine_creation_does_not_connect() -> None:
     engine.dispose()
 
 
-def test_app_starts_without_database(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_app_starts_without_database_but_reports_unhealthy() -> None:
+    from backend.api.health import DatabaseProbe, get_database_probe
     from backend.api.main import create_app
 
-    monkeypatch.setenv("DATABASE_URL", UNREACHABLE_URL)
-    response = TestClient(create_app()).get("/health")
-    assert response.status_code == 200
+    app = create_app()
+    probe = DatabaseProbe(lambda: build_probe_engine(_settings(database_url=UNREACHABLE_URL)))
+    app.dependency_overrides[get_database_probe] = lambda: probe
+    client = TestClient(app)
+    assert client.get("/").status_code == 200  # the process itself starts and answers
+    response = client.get("/health")
+    assert response.status_code == 503 and response.json() == {"status": "unavailable"}
+
+
+def test_probe_engine_does_not_use_the_request_pool() -> None:
+    engine = build_probe_engine(_settings(database_url=UNREACHABLE_URL))
+    assert isinstance(engine.pool, NullPool)
+    with pytest.raises(DatabaseNotConfiguredError):
+        build_probe_engine(_settings(database_url=None))
 
 
 def test_get_db_closes_session(monkeypatch: pytest.MonkeyPatch) -> None:

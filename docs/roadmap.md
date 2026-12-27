@@ -127,7 +127,19 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   * metrics and alerting;
   * image digest pinning and scanning;
   * an agent installer or Windows service;
-  * packaging of the API and its mTLS proxy.
+  * a service definition for the API and its mTLS proxy.
+* **Production hardening (Day 19, done; not deployed to production).** Fixes from the
+  2026-12-26 audit ([production-configuration.md](production-configuration.md)):
+  * unsafe production settings are refused at start-up;
+  * agent endpoints refuse forwarded requests (impersonation fix), and proxy headers are
+    off by default;
+  * `/health` and `/ready` check the database;
+  * `LOG_LEVEL` and `LOG_FORMAT` apply to the API;
+  * no API docs in production; `python -m backend.api` runs the server.
+
+  No migration. Still pending from the audit: database roles that protect `audit_log`,
+  rate and size limits, agent-to-source binding, TLS for scanned MySQL sources, secret
+  files or a vault, tenant and data-source provisioning, result ingestion.
 * **Maintenance scheduler (Day 16, done).**
   * `python -m backend.agent_gateway.maintenance --loop` runs health evaluation and
     lease recovery periodically as a standalone process, reusing the Day 14 services.

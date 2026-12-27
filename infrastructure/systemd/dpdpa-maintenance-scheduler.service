@@ -25,6 +25,8 @@ Type=exec
 User=dpdpa-core
 Group=dpdpa-core
 WorkingDirectory=/opt/dpdpa
+# Strict checks (docs/production-configuration.md); core.env can override this.
+Environment=APP_ENV=production
 EnvironmentFile=/etc/dpdpa/core.env
 Environment=MAINTENANCE_STATUS_FILE=%t/dpdpa-scheduler/status.json
 Environment=LOG_FORMAT=json

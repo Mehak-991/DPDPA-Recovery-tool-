@@ -6,9 +6,11 @@ a database connection, and the API can start while PostgreSQL is unavailable.
 
 from collections.abc import Iterator
 from functools import lru_cache
+from typing import Any, Final
 
-from sqlalchemy import Engine, create_engine
+from sqlalchemy import Engine, create_engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
+from sqlalchemy.pool import NullPool
 
 from backend.common.config import Settings, get_settings
 
@@ -34,6 +36,27 @@ def build_engine(settings: Settings) -> Engine:
         connect_args={"connect_timeout": settings.db_connect_timeout},
         echo=settings.db_echo,
     )
+
+
+PROBE_TIMEOUT_SECONDS: Final = 3
+
+
+def build_probe_engine(settings: Settings) -> Engine:
+    """An engine for health checks only: no pool, short timeouts.
+
+    Separate from the request pool, so a busy pool is not reported as a database outage
+    and a health check never waits for (or takes) a request's connection.
+    """
+    if not settings.database_url:
+        raise DatabaseNotConfiguredError("DATABASE_URL is not set.")
+    connect_args: dict[str, Any] = {}
+    if make_url(settings.database_url).get_backend_name() == "postgresql":
+        connect_args = {
+            "connect_timeout": min(PROBE_TIMEOUT_SECONDS, settings.db_connect_timeout),
+            "options": f"-c statement_timeout={PROBE_TIMEOUT_SECONDS * 1000}",
+            "tcp_user_timeout": PROBE_TIMEOUT_SECONDS * 1000,
+        }
+    return create_engine(settings.database_url, poolclass=NullPool, connect_args=connect_args)
 
 
 @lru_cache

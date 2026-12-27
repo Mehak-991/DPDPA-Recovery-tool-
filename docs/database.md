@@ -71,5 +71,9 @@ The application must connect with a role that has only `INSERT` and `SELECT` on
 `audit_log`. Stronger guarantees (for example a trigger that rejects
 UPDATE/DELETE, write-once external log shipping, or hash chaining) can be added later.
 
+The API's role also needs `SELECT` on `alembic_version`, which `/ready` reads. With
+`APP_ENV=production`, connections to another host must use TLS
+([production-configuration.md](production-configuration.md)).
+
 The local Docker setup uses a single superuser role (`app`) for convenience. It does
 **not** apply these restrictions.

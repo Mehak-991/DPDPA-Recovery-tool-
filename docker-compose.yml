@@ -91,6 +91,9 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD must be set in .env}@postgres:5432/${POSTGRES_DB:-discovery}
+      # The image defaults to production, which requires TLS to the database. The local
+      # postgres service has none, so this development stack says what it is.
+      APP_ENV: ${APP_ENV:-development}
       LOG_FORMAT: json
       MAINTENANCE_STATUS_FILE: /run/dpdpa/scheduler-status.json
       MAINTENANCE_INTERVAL_SECONDS: ${MAINTENANCE_INTERVAL_SECONDS:-30}

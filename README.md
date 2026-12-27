@@ -7,7 +7,7 @@ Protection Act, 2023 (DPDPA)**. It finds personal data across an organisation's 
 classifies it by sensitivity, keeps a data inventory, and supports privacy workflows such as data
 principal rights requests, retention, and breach response.
 
-> **Status:** Day 17, production deployment packaging and service management. PostgreSQL/Redis services,
+> **Status:** Day 19, production configuration hardening (not deployed to production). PostgreSQL/Redis services,
 > schema and migrations exist. The Core manages scan lifecycles and persistent scan
 > tasks (claiming, retries, audit; no execution yet), creates and cancels a scan's tasks
 > atomically, and exposes them through an OIDC/JWT-authenticated, tenant-isolated REST
@@ -255,8 +255,12 @@ uv run uvicorn backend.api.main:app --reload
 ```
 
 - API root: http://127.0.0.1:8000/
-- Health check: http://127.0.0.1:8000/health
-- Interactive docs: http://127.0.0.1:8000/docs
+- Health check: http://127.0.0.1:8000/health (503 when PostgreSQL is down)
+- Readiness (database reachable and migrated): http://127.0.0.1:8000/ready
+- Interactive docs: http://127.0.0.1:8000/docs (not served in production)
+
+For production, use `python -m backend.api` with `APP_ENV=production`; see
+[docs/production-configuration.md](docs/production-configuration.md).
 
 ### Running backend tests
 

@@ -7,9 +7,13 @@
 #   docker build -f infrastructure/docker/core.Dockerfile -t dpdpa-core .
 #   docker run ... dpdpa-core                                   # scheduler (--loop)
 #   docker run ... dpdpa-core alembic upgrade head              # migrations
-#   docker run ... dpdpa-core uvicorn backend.api.main:app ...      # API (behind the mTLS proxy)
+#   docker run ... dpdpa-core python -m backend.api --host 0.0.0.0  # API (behind the mTLS proxy)
 #
-# DATABASE_URL and other settings come from the environment at run time.
+# DATABASE_URL and other settings come from the environment at run time. The image
+# defaults to APP_ENV=production, which refuses unsafe settings (Day 19, see
+# docs/production-configuration.md); local compose services override it.
+# UVICORN_PROXY_HEADERS covers anyone who starts `uvicorn` directly in this image:
+# proxy headers stay off unless switched on explicitly.
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG UV_IMAGE=ghcr.io/astral-sh/uv:0.13.12
@@ -37,7 +41,9 @@ COPY backend /opt/dpdpa/backend
 ENV PATH=/opt/dpdpa/.venv/bin:$PATH \
     PYTHONPATH=/opt/dpdpa \
     PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+    PYTHONUNBUFFERED=1 \
+    APP_ENV=production \
+    UVICORN_PROXY_HEADERS=false
 WORKDIR /opt/dpdpa
 USER 10002:10002
 STOPSIGNAL SIGTERM

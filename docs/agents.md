@@ -124,26 +124,11 @@ Not provided by this repository; required before agents can connect:
 | TLS-terminating proxy | Requires a client certificate and verifies it against the agent CA only. |
 | Header hygiene | The proxy **overwrites or removes** `X-Client-Verify` and `X-Client-Cert` on every request. |
 | Network isolation | The Core's agent listener is reachable **only** from the proxy, and the proxy's addresses are listed in `AGENT_MTLS_TRUSTED_PROXIES`. |
-| Peer address | The ASGI server must not rewrite the client address from `X-Forwarded-For` (uvicorn: `--no-proxy-headers`, or `--forwarded-allow-ips` limited to the proxies). Otherwise the trusted-peer check sees the agent's address and rejects every request. |
+| No forwarding headers | The proxy sends neither `X-Forwarded-For` nor `Forwarded` to agent endpoints: the Core refuses such requests, because a server that trusts them would let a caller pose as the proxy ([details](production-configuration.md#agent-identity-and-forwarding-headers)). |
+| No other way in | A listener without client-certificate verification must block `/api/v1/agent/` and remove both certificate headers. |
 
-Example nginx configuration (illustrative):
-
-```nginx
-server {
-    listen 8443 ssl;
-    ssl_certificate         /etc/nginx/tls/core.crt;
-    ssl_certificate_key     /etc/nginx/tls/core.key;
-    ssl_client_certificate  /etc/nginx/tls/agent-ca.crt;   # agent CA only
-    ssl_verify_client       on;
-    ssl_crl                 /etc/nginx/tls/agent-ca.crl;
-
-    location /api/v1/agent/ {
-        proxy_set_header X-Client-Verify $ssl_client_verify;        # overwrites client values
-        proxy_set_header X-Client-Cert   $ssl_client_escaped_cert;
-        proxy_pass http://core-agent-listener:8000;
-    }
-}
-```
+An nginx example for both listeners is in
+[production-configuration.md](production-configuration.md#agent-identity-and-forwarding-headers).
 
 Settings (`.env`):
 
@@ -824,7 +809,8 @@ docker compose --profile core-services run --rm maintenance-scheduler alembic up
 docker compose --profile core-services up -d --build maintenance-scheduler
 ```
 
-The service builds `DATABASE_URL` from the same `POSTGRES_*` variables as the
+The service runs with `APP_ENV=development` unless you set it, because the local
+`postgres` service has no TLS. It builds `DATABASE_URL` from the same `POSTGRES_*` variables as the
 `postgres` service. It has a read-only root filesystem, drops capabilities, publishes
 no ports, and uses `--health-check` as its health check. URL-encode the password if it
 contains reserved characters.
@@ -860,7 +846,9 @@ code 2, and the message names the setting, never its value:
 
 **Maintenance scheduler** (`--loop`, `backend/agent_gateway/preflight.py`):
 
-* settings are valid and `DATABASE_URL` is set; otherwise exit 2;
+* settings are valid and `DATABASE_URL` is set; otherwise exit 2. The systemd unit and the
+  image set `APP_ENV=production`, which also requires TLS to a remote database
+  ([production-configuration.md](production-configuration.md));
 * the database is PostgreSQL; otherwise exit 2, because without the advisory lock
   passes could overlap;
 * the database is reachable. Retries back off (1, 2, 4 … 10 s) until
@@ -1001,13 +989,16 @@ Verified locally, on Docker Desktop (Windows) with PostgreSQL 18:
 **Not verified:**
 * a real production deployment;
 * the systemd units on a Linux host (they are statically checked by tests only);
-* the agent against a real Core behind the mTLS proxy;
+* the agent against a production Core and proxy. Day 19 checked this locally only: the
+  real agent, nginx with the documented configuration, the Core image and PostgreSQL with
+  TLS, all with throwaway certificates;
 * the compose `secrets` file-ownership behaviour on a Linux Docker host.
 
 ### Deployment dependencies and limitations
 
 * **mTLS proxy and agent CA** (see [mTLS infrastructure requirements](#mtls-infrastructure-requirements)),
-  and the Core API deployment itself, are not packaged here.
+  and a service definition for the Core API, are not packaged here. The API can be run from
+  the Core image ([production-configuration.md](production-configuration.md#running-the-api)).
 * **Secret delivery:**
   * `DATABASE_URL` and `DPDPA_SRC_*` come from the environment (a 0600 env file, or
     your orchestrator's secret store);
