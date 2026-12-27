@@ -263,7 +263,8 @@ uv run uvicorn backend.api.main:app --reload
 - Interactive docs: http://127.0.0.1:8000/docs (not served in production)
 
 For production, use `python -m backend.api` with `APP_ENV=production`; see
-[docs/production-configuration.md](docs/production-configuration.md).
+[docs/production-configuration.md](docs/production-configuration.md). To run the asset inventory
+pilot on one computer, follow [docs/pilot-local-runbook.md](docs/pilot-local-runbook.md).
 
 ### Running backend tests
 

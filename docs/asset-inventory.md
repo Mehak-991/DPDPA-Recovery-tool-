@@ -13,6 +13,8 @@ Contents: [flow](#flow) · [what the agent sends](#what-the-agent-sends) ·
 [admin commands](#admin-commands) · [upgrade and rollback](#upgrade-and-rollback) ·
 [limitations](#limitations)
 
+To try it on one computer, step by step: [pilot-local-runbook.md](pilot-local-runbook.md).
+
 ## Flow
 
 1. An administrator creates the tenant and the data source on the Core host with
