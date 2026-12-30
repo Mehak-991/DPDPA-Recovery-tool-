@@ -27,7 +27,7 @@ from backend.admin import __main__ as cli
 from backend.orchestrator.settlement import ScanSettlementService
 from backend.store.models import AuditLog, DataSource, Tenant
 from tests.database_guard import drop_test_database
-from tests.integration.conftest import REPO_ROOT
+from tests.integration.conftest import REPO_ROOT, grant_read
 from tests.integration.test_agent_channel_postgres import (  # noqa: F401 - fixtures by name
     Org,
     app,
@@ -53,10 +53,13 @@ Run = Callable[..., tuple[int, str, str]]
 
 
 @pytest.fixture
-def run(factory: Factory, capsys: pytest.CaptureFixture[str]) -> Run:
+def run(engine: Engine, capsys: pytest.CaptureFixture[str]) -> Run:
+    # The command line has the rights of dpdpa_ops, not of the API (see conftest.py).
+    ops = sessionmaker(bind=engine, info={"role": "dpdpa_ops"})
+
     def call(*argv: str) -> tuple[int, str, str]:
         capsys.readouterr()
-        code = cli.main(argv, session_factory=factory)
+        code = cli.main(argv, session_factory=ops)
         captured = capsys.readouterr()
         return code, captured.out, captured.err
 
@@ -345,7 +348,7 @@ def check_pilot_items(items: list[dict[str, Any]], schema: str) -> None:
 
 def test_pilot_flow_with_postgresql(
     run: Run, factory: Factory, public: TestClient, org: Org, app: Any, tmp_path: Path,
-    test_db_url: URL, engine: Engine, caplog: pytest.LogCaptureFixture,
+    source_db_url: URL, engine: Engine, caplog: pytest.LogCaptureFixture,
 ) -> None:  # fmt: skip
     schema = f"pilot_{uuid.uuid4().hex[:6]}"
     with engine.begin() as conn:
@@ -356,11 +359,17 @@ def test_pilot_flow_with_postgresql(
             text(f'INSERT INTO "{schema}".customers VALUES (1, :e)'),  # noqa: S608
             {"e": PII_SENTINEL},
         )
+        conn.execute(
+            text(f'CREATE VIEW "{schema}".adults AS SELECT id FROM "{schema}".customers')  # noqa: S608
+        )
+    grant_read(engine, schema, source_db_url)
     try:
         items = pilot(
-            run, factory, public, org, app, tmp_path, test_db_url, "postgresql", schema, caplog
+            run, factory, public, org, app, tmp_path, source_db_url, "postgresql", schema, caplog
         )
-        assert len(items) == 2
+        assert len(items) == 3
+        types = {i["path"]: i["asset_type"] for i in items}
+        assert types[f"{schema}.adults"] == "view" and types[f"{schema}.customers"] == "table"
         check_pilot_items(items, schema)
     finally:
         with engine.begin() as conn:
@@ -369,7 +378,7 @@ def test_pilot_flow_with_postgresql(
 
 def test_pilot_flow_with_mysql(
     run: Run, factory: Factory, public: TestClient, org: Org, app: Any, tmp_path: Path,
-    mysql_url: URL, caplog: pytest.LogCaptureFixture,
+    mysql_url: URL, source_mysql_url: URL, caplog: pytest.LogCaptureFixture,
 ) -> None:  # fmt: skip
     mysql = create_engine(mysql_url, connect_args={"connect_timeout": 3})
     tables = ("customers", f"visits_{MOBILE}")
@@ -379,7 +388,9 @@ def test_pilot_flow_with_mysql(
                 conn.execute(text(f"CREATE TABLE `{table}` (id int, email varchar(100))"))
             conn.execute(text("INSERT INTO customers VALUES (1, :e)"), {"e": PII_SENTINEL})
         schema = str(mysql_url.database)
-        items = pilot(run, factory, public, org, app, tmp_path, mysql_url, "mysql", schema, caplog)
+        items = pilot(
+            run, factory, public, org, app, tmp_path, source_mysql_url, "mysql", schema, caplog
+        )
         check_pilot_items(items, schema)
     finally:
         with mysql.begin() as conn:

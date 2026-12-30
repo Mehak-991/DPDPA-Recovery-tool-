@@ -129,7 +129,7 @@ class DiscoveredAsset(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     path: str = Field(max_length=MAX_ASSET_PATH_LENGTH, pattern=ASSET_PATH_PATTERN)
-    asset_type: Literal["table"]
+    asset_type: Literal["table", "view"]
     size_bytes: int | None = Field(default=None, ge=0, le=2**63 - 1)
     source_modified_at: AwareDatetime | None = None
 

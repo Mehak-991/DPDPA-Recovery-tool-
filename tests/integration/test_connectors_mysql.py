@@ -9,14 +9,17 @@ from collections.abc import Iterator
 
 import pytest
 from sqlalchemy import Engine, create_engine, text
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
 
-from agent.connectors.contract import AssetRef, ConnectionState, ResultStatus
+from agent.connectors.contract import AssetKind, AssetRef, ConnectionState, ResultStatus
 from agent.connectors.database import DatabaseConnectorConfig, MySQLConnector
 from agent.connectors.errors import (
     ConnectorAuthenticationError,
+    ConnectorAuthorizationError,
     ConnectorNotFoundError,
     ConnectorSamplingError,
+    UnsupportedOperationError,
 )
 from agent.connectors.registry import build_default_registry
 from agent.extractor import MySQLSampler
@@ -51,20 +54,27 @@ def mysql_engine() -> Iterator[Engine]:
             [{"i": i, "e": f"user{i}@example.com", "p": f"9{i:09d}"} for i in range(1, 31)],
         )
         conn.execute(text("CREATE TABLE conn_nopk (email VARCHAR(100))"))
+        conn.execute(text("CREATE OR REPLACE VIEW conn_view AS SELECT email FROM conn_people"))
     yield eng
     with eng.begin() as conn:
+        conn.execute(text("DROP VIEW IF EXISTS conn_view"))
         for t in TABLES:
             conn.execute(text(f"DROP TABLE IF EXISTS {t}"))
     eng.dispose()
 
 
-@pytest.fixture
-def connector(mysql_engine: Engine) -> MySQLConnector:
-    created = build_default_registry().create(
-        "mysql", DatabaseConnectorConfig(), engine=mysql_engine
-    )
+def connect(engine: Engine) -> MySQLConnector:
+    created = build_default_registry().create("mysql", DatabaseConnectorConfig(), engine=engine)
     assert isinstance(created, MySQLConnector)
     return created
+
+
+@pytest.fixture
+def connector(mysql_engine: Engine, source_mysql_url: URL) -> Iterator[MySQLConnector]:
+    """The source through a login that may only read."""
+    eng = create_engine(source_mysql_url, connect_args={"connect_timeout": 3})
+    yield connect(eng)
+    eng.dispose()
 
 
 def _asset(connector: MySQLConnector, name: str) -> AssetRef:
@@ -82,6 +92,25 @@ def test_list_assets_and_schema(connector: MySQLConnector) -> None:
     schema = connector.get_schema(_asset(connector, "conn_people"))
     assert schema.field_names == ("id", "email", "phone")
     assert schema.sampleable and next(f for f in schema.fields if f.name == "id").primary_key
+
+
+def test_views_are_listed_with_their_own_kind_and_not_sampled(connector: MySQLConnector) -> None:
+    kinds = {a.name: a.kind for a in connector.list_assets()}
+    assert kinds["conn_view"] is AssetKind.VIEW and kinds["conn_people"] is AssetKind.TABLE
+    view = _asset(connector, "conn_view")
+    schema = connector.get_schema(view)
+    assert schema.field_names == ("email",) and not schema.sampleable
+    with pytest.raises(UnsupportedOperationError):
+        connector.sample(view)
+
+
+def test_account_with_write_access_is_refused(mysql_engine: Engine) -> None:
+    writer = connect(mysql_engine)  # has all rights on the test database
+    check = writer.test_connection()
+    assert not check.ok and check.state is ConnectionState.WRITE_ACCESS
+    with pytest.raises(ConnectorAuthorizationError) as exc_info:
+        writer.list_assets()
+    assert exc_info.value.cause_code == "write_access"
 
 
 def test_table_without_primary_key_is_flagged_not_sampleable(connector: MySQLConnector) -> None:
@@ -103,11 +132,13 @@ def test_sample_matches_the_unchanged_sampler(
     assert batch.status is ResultStatus.OK
 
 
-def test_discovery_is_read_only(connector: MySQLConnector, mysql_engine: Engine) -> None:
+def test_discovery_is_read_only(mysql_engine: Engine) -> None:
     # A READ ONLY transaction blocks data changes (error 1792). DDL is not covered: MySQL
     # implicitly commits before DDL. The adapters issue catalog reads only; a read-only
     # database user remains the primary control (see docs/connector-architecture.md).
-    with connector._read_only() as conn, pytest.raises(OperationalError) as exc_info:
+    # Uses the login that may write, so that only the transaction stops the statement.
+    with mysql_engine.connect() as conn, pytest.raises(OperationalError) as exc_info:
+        connect(mysql_engine)._sampler._begin_read_only(conn)
         conn.execute(text("DELETE FROM conn_people"))
     assert exc_info.value.orig.args[0] == 1792
     with mysql_engine.connect() as conn:
@@ -115,7 +146,7 @@ def test_discovery_is_read_only(connector: MySQLConnector, mysql_engine: Engine)
 
 
 def test_missing_table(connector: MySQLConnector) -> None:
-    ghost = AssetRef("mysql", "x.ghost", connector.list_assets()[0].kind, "ghost", None)
+    ghost = AssetRef("mysql", "x.ghost", AssetKind.TABLE, "ghost", None)
     with pytest.raises(ConnectorNotFoundError):
         connector.sample(ghost)
 

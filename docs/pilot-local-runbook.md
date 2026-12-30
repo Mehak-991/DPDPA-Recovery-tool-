@@ -29,7 +29,8 @@ Contents: [before you start](#before-you-start) · [1. tenant and source](#1-ten
 
 ### Reader account
 
-Discovery only lists tables, so the account needs **no right to read rows**.
+Discovery only lists tables and views, so the account needs **no right to read rows**. An account
+that can change data is refused: the scan fails with `authorization` / `write_access`.
 
 PostgreSQL: permission to connect is enough.
 
@@ -255,6 +256,8 @@ $inventory.items | Format-Table path, asset_type, last_seen_at
 | scan stays `pending` | it was not started (3e) |
 | scan stays `running` | the agent has not run, or the scheduler is not running |
 | scan stays `running` after the agent was stopped or lost its connection | normal for some minutes: the task is taken back when its lease ends (5 minutes) and retried 1 minute later. Keep the scheduler and an agent running |
+| the scan fails with `write_access` | the source account can change data; use a [reader account](#reader-account) |
+| `409 source_scan_in_progress` | another scan of this source is still open; wait for it or cancel it |
 | `credentials_secret_missing` | the password variable is not set in the agent's window |
 | `credentials_unknown_source` | the source id is not in `sources.json` |
 
@@ -296,7 +299,7 @@ agent.
 | Agent host next to the source | outbound HTTPS to the Core; a persistent, backed-up state directory | same computer |
 | Secret storage | `DATABASE_URL`, source passwords and private keys, readable by one service each | environment variables |
 | Monitoring | alerts on `/ready`, both health checks and certificate expiry | manual checks |
-| Protected `audit_log` | a separate migration login, so the application cannot alter audit rows ([database.md](database.md)) | one login for both |
+| Separate database logins | the application cannot alter audit rows, and row-level security takes effect ([database.md](database.md#database-logins-day-25)) | one login for everything, unless `roles.sql` was run |
 
 Settings, proxy configuration and the go-live checklist are in
 [production-configuration.md](production-configuration.md#before-going-live).

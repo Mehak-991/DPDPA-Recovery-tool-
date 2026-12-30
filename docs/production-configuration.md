@@ -21,6 +21,7 @@ broken. All problems are listed at once, by setting name. Values are never print
 | `DEBUG` | Must be false |
 | `DB_ECHO` | Must be false (it logs SQL with its values) |
 | `DATABASE_URL` | PostgreSQL, with `sslmode=verify-full`, `verify-ca` or `require`. Exempt: a loopback address or a Unix socket |
+| `OPS_DATABASE_URL`, `MIGRATION_DATABASE_URL` | Same as `DATABASE_URL`, when set |
 | `AUTH_ISSUER`, `AUTH_JWKS_URL` | `https://`, without credentials in the URL |
 | `AGENT_MTLS_TRUSTED_PROXIES` | Addresses or networks no wider than /24 (IPv4) or /64 (IPv6) |
 | `FORWARDED_ALLOW_IPS` | The same limits, and never `*`. Applies in **every** environment |
@@ -28,6 +29,11 @@ broken. All problems are listed at once, by setting name. Values are never print
 The API also requires `DATABASE_URL`, `AUTH_ISSUER`, `AUTH_AUDIENCE`, a key source
 (`AUTH_JWKS_URL` or `AUTH_PUBLIC_KEY`), asymmetric `AUTH_ALGORITHMS` and valid agent header
 names. The scheduler does not need these.
+
+`DATABASE_URL` is the API's login (`dpdpa_app`). The scheduler and the admin commands use
+`OPS_DATABASE_URL` (`dpdpa_ops`), and Alembic uses `MIGRATION_DATABASE_URL` (`dpdpa_owner`). Give
+each process only its own setting. How to create the logins:
+[database.md](database.md#database-logins-day-25).
 
 Two settings are allowed but logged as a warning by the API:
 * `sslmode=require` encrypts but does not check who the server is. Prefer
@@ -140,10 +146,12 @@ Both endpoints need no authentication and return fixed keywords only.
 | Endpoint | 200 | 503 |
 | -------- | --- | --- |
 | `GET /health` | `{"status":"ok"}`: the process answers and the database is reachable | `{"status":"unavailable"}` |
-| `GET /ready` | `{"status":"ready","checks":{"database":"ok","schema":"ok"}}` | `"status":"not_ready"`, with `database` = `unavailable` or `schema` = `outdated` / `unknown` |
+| `GET /ready` | `{"status":"ready","checks":{"database":"ok","schema":"ok"}}` | `"status":"not_ready"`, with `database` = `unavailable` / `unsafe_login` or `schema` = `outdated` / `unknown` |
 
 * `outdated` means the database is not at this code's Alembic revision, or the API's
   database role cannot read `alembic_version` (it needs `SELECT`).
+* `unsafe_login` (production only) means the API's login owns tables or can change or delete
+  audit entries ([database.md](database.md#database-logins-day-25)).
 * Use `/ready` for load balancers and deployment checks.
 * **Do not use either as a liveness check that restarts the API.** Restarting does not
   repair a database, and every instance would restart at once. Use a TCP check or `GET /`.
@@ -170,12 +178,15 @@ include the client address and the request path with its query string.
 - [ ] From outside, `/api/v1/agent/check-in` on the public listener answers 404.
 - [ ] A request to the agent listener without a client certificate is refused.
 - [ ] A direct request to the Core with forged certificate headers answers 401.
-- [ ] The database roles protect `audit_log` ([database.md](database.md)).
+- [ ] `infrastructure/database/roles.sql` has run, and the API, the scheduler and Alembic each
+      use their own login ([database.md](database.md#database-logins-day-25)).
+- [ ] Each source account is read-only; the agent refuses any other
+      ([agents.md](agents.md#source-material-credentials)).
 - [ ] Rate limits are set at the proxy; the Core has none. The Core refuses bodies over 1 MiB;
       set a similar limit at the proxy.
 - [ ] The maintenance scheduler runs. Without it, failed scans are neither retried nor closed.
 - [ ] The identity provider issues the `assets:read` scope.
-- [ ] Only administrators can run `python -m backend.admin` or read `DATABASE_URL`.
+- [ ] Only administrators can run `python -m backend.admin` or read the database URLs.
 - [ ] The agent's state directory is persistent and backed up.
 - [ ] Table names of each source were reviewed for people's names before its first scan
       ([asset-inventory.md](asset-inventory.md#what-the-agent-sends)).

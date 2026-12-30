@@ -33,6 +33,7 @@ and revocation locks only the agent, so the orders are compatible.
 
 import uuid
 from collections.abc import Callable, Iterable, Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
@@ -154,6 +155,12 @@ class AgentGatewayService:
 
     # ------------------------------------------------------------------ identity
 
+    def _transaction(self, principal: AgentPrincipal) -> AbstractContextManager[Session]:
+        """A transaction limited to the agent's own tenant."""
+        if not isinstance(principal, AgentPrincipal):
+            raise AgentAuthenticationError(AgentAuthFailure.UNKNOWN_AGENT)
+        return self.tasks._transaction(principal.tenant_id)
+
     @staticmethod
     def _lock_agent(session: Session, principal: AgentPrincipal, *, exclusive: bool) -> Agent:
         """Lock the principal's agent row and re-check that it may still act."""
@@ -192,7 +199,7 @@ class AgentGatewayService:
 
     def check_in(self, principal: AgentPrincipal) -> AgentStatusView:
         """Record the agent's presence and return its status. Always audited."""
-        with self.tasks._transaction() as session:
+        with self._transaction(principal) as session:
             agent = self._lock_agent(session, principal, exclusive=True)
             now = self._record_presence(session, agent, principal.actor)
             AgentRegistryService._audit(session, agent, ACTION_CHECKED_IN, principal.actor, {})
@@ -216,7 +223,7 @@ class AgentGatewayService:
         """Update ``last_seen_at`` with server time. Audited at most once per
         ``heartbeat_audit_interval`` per agent (the agent row lock serialises concurrent
         heartbeats, so the throttle cannot be raced)."""
-        with self.tasks._transaction() as session:
+        with self._transaction(principal) as session:
             agent = self._lock_agent(session, principal, exclusive=True)
             now = self._record_presence(session, agent, principal.actor)
             last_audited = session.scalar(
@@ -267,7 +274,7 @@ class AgentGatewayService:
         types = _task_types(task_types)
         limit, offset = check_page(limit, offset)
         agent_id = str(principal.agent_id)
-        with self.tasks._transaction() as session:
+        with self._transaction(principal) as session:
             self._lock_agent(session, principal, exclusive=False)
             rows, total = repo.page_for_agent(
                 session,
@@ -309,7 +316,7 @@ class AgentGatewayService:
         raise TaskNotFoundError(f"Task {task_id} not found")
 
     def get_task(self, principal: AgentPrincipal, task_id: uuid.UUID) -> AgentTaskView:
-        with self.tasks._transaction() as session:
+        with self._transaction(principal) as session:
             self._lock_agent(session, principal, exclusive=False)
             task = self._visible_task(session, principal, task_id, claimable=True)
             return self._agent_view(session, _view(task, changed=False), principal)
@@ -324,7 +331,7 @@ class AgentGatewayService:
         scan_id: uuid.UUID | None = None,
     ) -> AgentTaskView | None:
         types = _task_types(task_types)
-        with self.tasks._transaction() as session:
+        with self._transaction(principal) as session:
             self._lock_agent(session, principal, exclusive=False)
             view = self.tasks._claim_next_in(
                 session, principal.tenant_id, str(principal.agent_id), types, scan_id
@@ -333,7 +340,7 @@ class AgentGatewayService:
 
     def claim(self, principal: AgentPrincipal, task_id: uuid.UUID) -> AgentTaskView:
         """Claim (acknowledge) a task reserved for this agent or in the pool."""
-        with self.tasks._transaction() as session:
+        with self._transaction(principal) as session:
             self._lock_agent(session, principal, exclusive=False)
             self._visible_task(session, principal, task_id, claimable=True)
             view = self.tasks._claim_in(
@@ -347,7 +354,7 @@ class AgentGatewayService:
         task_id: uuid.UUID,
         operation: Callable[[Session, uuid.UUID, uuid.UUID, str], TaskView],
     ) -> AgentTaskView:
-        with self.tasks._transaction() as session:
+        with self._transaction(principal) as session:
             self._lock_agent(session, principal, exclusive=False)
             self._visible_task(session, principal, task_id, claimable=False)
             view = operation(session, task_id, principal.tenant_id, str(principal.agent_id))

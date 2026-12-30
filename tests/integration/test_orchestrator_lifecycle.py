@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.orchestrator import (
     CancellationNotPermittedError,
+    DataSourceNotFoundError,
     FailureCategory,
     InMemoryProgressStore,
     InvalidScanConfigurationError,
@@ -37,6 +38,11 @@ ACTOR = "user:ops-admin"
 SENTINEL_VAULT_REF = "vault://zz-sentinel-secret-path"
 SENTINEL_OWNER = "zz.sentinel.owner@example.com"
 SENTINEL_NAME = "crm-db-zz-sentinel-name"
+
+
+# With row-level security (Day 25) another tenant's source is not visible, so it is reported
+# as unknown. The mismatch check remains for a login the policies do not apply to.
+FOREIGN_SOURCE = (DataSourceNotFoundError, TenantSourceMismatchError)
 
 
 @pytest.fixture(scope="module")
@@ -122,7 +128,7 @@ def test_tenant_source_mismatch(
 ) -> None:
     tenant_a, _ = make_source(factory)
     _, source_b = make_source(factory)
-    with pytest.raises(TenantSourceMismatchError):
+    with pytest.raises(FOREIGN_SOURCE):
         service.create_scan(tenant_id=tenant_a, source_id=source_b, actor=ACTOR)
     with factory() as s:
         assert s.scalars(select(Scan).where(Scan.source_id == source_b)).first() is None

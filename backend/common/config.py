@@ -36,6 +36,13 @@ class Settings(BaseSettings):
 
     # Secrets / connection strings: no defaults, supplied via environment only.
     database_url: str | None = None
+    """The API's database login (``dpdpa_app``); see infrastructure/database/roles.sql."""
+    ops_database_url: str | None = None
+    """Login of the maintenance scheduler and the admin command line (``dpdpa_ops``).
+    Unset: ``DATABASE_URL``. Leave it out of the API's environment."""
+    migration_database_url: str | None = None
+    """Login that owns the tables (``dpdpa_owner``), used by Alembic only. Unset:
+    ``DATABASE_URL``. Leave it out of every running service's environment."""
     redis_url: str | None = None
 
     # Database connection pool (SQLAlchemy QueuePool).

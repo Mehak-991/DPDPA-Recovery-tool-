@@ -68,7 +68,7 @@ def flaky(failures: int, heads: frozenset[str]) -> Any:
     return current
 
 
-HEAD = frozenset({"4c1e7a90d2f6"})
+HEAD = frozenset({"c2f8416be05d"})
 
 
 # --------------------------------------------------------------------------- preflight

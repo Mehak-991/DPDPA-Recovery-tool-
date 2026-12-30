@@ -57,7 +57,7 @@ logger = logging.getLogger(__name__)
 ACTION_INVENTORY_RECORDED: Final = "inventory.recorded"
 INVENTORY_SOURCE_TYPES: Final = frozenset({"postgresql", "mysql"})
 """Source types whose inventory the Core accepts. S3 is not part of the pilot."""
-INVENTORY_ASSET_TYPES: Final = frozenset({AssetType.TABLE})
+INVENTORY_ASSET_TYPES: Final = frozenset({AssetType.TABLE, AssetType.VIEW})
 MAX_BATCH_ASSETS: Final = 500
 MAX_TASK_ASSETS: Final = 100_000
 
@@ -146,7 +146,7 @@ class AssetIngestionService:
             raise InvalidTaskConfigurationError("a batch contains an invalid asset")
         if len({a.path for a in assets}) != len(assets):
             raise InvalidTaskConfigurationError("a batch contains duplicate assets")
-        with self._tasks._transaction() as session:
+        with self._gateway._transaction(principal) as session:
             task = self._task(session, principal, task_id)
             self._require_current(task, attempt)
             self._tasks._require_running_scan(
@@ -183,7 +183,7 @@ class AssetIngestionService:
             AssetCountMismatchError: ``asset_count`` differs from what was received.
             The errors of :meth:`store_batch`. Nothing is changed.
         """
-        with self._tasks._transaction() as session:
+        with self._gateway._transaction(principal) as session:
             task = self._task(session, principal, task_id)
             if task.status is TaskStatus.COMPLETED:
                 same = (attempt, asset_count, truncated) == (

@@ -234,12 +234,12 @@ class ScanTaskCoordinator:
         """Create a ``pending`` scan together with its initial tasks.
 
         Raises:
-            InvalidScanConfigurationError, TenantSourceMismatchError: as
+            InvalidScanConfigurationError, TenantSourceMismatchError, SourceBusyError: as
                 :meth:`ScanLifecycleService.create_scan`. Nothing is written.
         """
         tenant_id, actor = self._ids(tenant_id, actor)
         source_id = _require_uuid("source_id", source_id)
-        with self.scans._transaction() as session:
+        with self.scans._transaction(tenant_id) as session:
             scan = self.scans._create_in(
                 session, tenant_id=tenant_id, source_id=source_id, actor=actor
             )
@@ -260,7 +260,7 @@ class ScanTaskCoordinator:
         """
         tenant_id, actor = self._ids(tenant_id, actor)
         scan_id = _require_uuid("scan_id", scan_id)
-        with self.scans._transaction() as session:
+        with self.scans._transaction(tenant_id) as session:
             scan = self.scans._load(session, scan_id, tenant_id, lock=True)
             created = self._ensure_initial_tasks(session, scan, actor)
             return self._result(session, scan, scan_changed=False, created=created)
@@ -277,7 +277,7 @@ class ScanTaskCoordinator:
         """
         tenant_id, actor = self._ids(tenant_id, actor)
         scan_id = _require_uuid("scan_id", scan_id)
-        with self.scans._transaction() as session:
+        with self.scans._transaction(tenant_id) as session:
             scan = self.scans._load(session, scan_id, tenant_id, lock=True)
             plan_transition(scan.status, ScanEvent.START)  # canonical error before any write
             created = self._ensure_initial_tasks(session, scan, actor)
@@ -300,7 +300,7 @@ class ScanTaskCoordinator:
         """
         tenant_id, actor = self._ids(tenant_id, actor)
         scan_id = _require_uuid("scan_id", scan_id)
-        with self.scans._transaction() as session:
+        with self.scans._transaction(tenant_id) as session:
             # Lock order task → scan (same as ScanTaskService), so an agent holding a
             # task lock while waiting for the scan cannot deadlock with us.
             repo.lock_open_tasks(session, scan_id, tenant_id)

@@ -144,6 +144,9 @@ Location: /api/v1/scans/7d0c4a3e-5b8f-4f8e-9a51-2f6d1c9b0e11
 }
 ```
 
+**One open scan per source** (Day 25): while a scan of the source is `pending` or `running`, the
+answer is `409` with the code `source_scan_in_progress`. Wait for that scan or cancel it.
+
 ### List scans
 
 `GET /api/v1/scans?status=pending&status=running&source_id=<uuid>&limit=20&offset=0`
@@ -286,7 +289,7 @@ Every error has the same body and an `X-Request-ID` header:
 | 401 | `unauthenticated`, `invalid_token`, `agent_unauthenticated` | missing, malformed, expired or untrusted token (`WWW-Authenticate: Bearer`); agent endpoints: any certificate authentication failure (one generic answer) |
 | 403 | `insufficient_scope`, `tenant_not_provisioned`, `four_eyes_required` | authenticated but not allowed |
 | 404 | `scan_not_found`, `task_not_found`, `agent_not_found`, `data_source_not_found`, `not_found` | missing, or another tenant's |
-| 409 | `scan_already_completed`, `cancellation_not_permitted`, `invalid_task_transition`, … | lifecycle conflict (existing domain codes) |
+| 409 | `scan_already_completed`, `source_scan_in_progress`, `cancellation_not_permitted`, `invalid_task_transition`, … | lifecycle conflict (existing domain codes) |
 | 413 | `payload_too_large` | request body over 1 MiB |
 | 422 | `validation_error` | bad UUID, enum, bounds or body. `details` lists `loc`, `type` and `msg`; **the submitted value is never echoed** |
 | 503 | `service_unavailable` (`Retry-After: 1`), `authentication_not_configured`, `authentication_unavailable`, `agent_authentication_not_configured` | database failure or lock timeout (nothing committed), auth unavailable |

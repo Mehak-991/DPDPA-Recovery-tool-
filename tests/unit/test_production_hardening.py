@@ -103,6 +103,8 @@ def test_a_misspelt_environment_cannot_disable_the_checks(name: str) -> None:
         ({"database_url": f"postgresql://u:{SECRET}@localhost/x?hostaddr=10.0.0.9"}, "sslmode"),
         ({"database_url": f"mysql+pymysql://u:{SECRET}@db.internal/x"}, "PostgreSQL"),
         ({"database_url": SECRET}, "not a valid database URL"),
+        ({"ops_database_url": DB}, "OPS_DATABASE_URL must set sslmode"),
+        ({"migration_database_url": DB}, "MIGRATION_DATABASE_URL must set sslmode"),
     ],
 )
 def test_unsafe_production_settings_are_refused(overrides: dict[str, Any], setting: str) -> None:

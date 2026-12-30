@@ -160,16 +160,16 @@ def main(
         print(describe_settings_error(exc), file=sys.stderr)
         return EXIT_USAGE
     if session_factory is None:
-        if not settings.database_url:
+        if not (settings.ops_database_url or settings.database_url):
             print("configuration error: DATABASE_URL is not set", file=sys.stderr)
             return EXIT_USAGE
-        from backend.store.database import get_session_factory  # needs DATABASE_URL
+        from backend.store.database import get_ops_session_factory  # needs a URL
 
-        session_factory = get_session_factory()
+        session_factory = get_ops_session_factory()
     try:
         with session_factory() as session:
             engine = session.get_bind().engine
-        wait_for_database(engine, timeout_seconds=0)
+        wait_for_database(engine, timeout_seconds=0, restricted_login=settings.is_production)
         _run(args, ProvisioningService(session_factory, actor=os_actor(), operator=args.operator))
     except DatabaseNotReady as exc:
         print(f"error: database {exc.reason}; nothing was changed", file=sys.stderr)

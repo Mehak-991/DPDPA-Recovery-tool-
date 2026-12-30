@@ -2,7 +2,7 @@
 #
 # Install (see docs/agents.md, "Deployment"):
 #   /opt/dpdpa              checkout with backend/, alembic.ini and `uv sync --frozen --no-dev`
-#   /etc/dpdpa/core.env     0600 root:root  DATABASE_URL and MAINTENANCE_* settings
+#   /etc/dpdpa/core.env     0600 root:root  OPS_DATABASE_URL and MAINTENANCE_* settings
 # Run `alembic upgrade head` before starting: a database whose schema is not at the
 # code's revision makes the scheduler exit with code 4.
 #

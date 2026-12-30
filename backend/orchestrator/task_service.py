@@ -37,7 +37,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
-from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -60,6 +59,7 @@ from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, Page, check_page
 from backend.orchestrator.service import _ACTOR_RE, _DETAIL_CODE_RE, DEFAULT_LOCK_TIMEOUT_MS
 from backend.orchestrator.task_parameters import validate_parameters
 from backend.orchestrator.task_state_machine import TaskEvent, plan_task_transition
+from backend.store import tenancy
 from backend.store.models import (
     AuditLog,
     FailureCategory,
@@ -234,15 +234,12 @@ class ScanTaskService:
     # ------------------------------------------------------------------ plumbing
 
     @contextmanager
-    def _transaction(self) -> Iterator[Session]:
+    def _transaction(self, tenant_id: uuid.UUID | None) -> Iterator[Session]:
+        """One transaction that sees only ``tenant_id``'s rows (``None``: no rows)."""
         session = self._session_factory()
         try:
             with session.begin():
-                if session.get_bind().dialect.name == "postgresql":
-                    session.execute(
-                        text("SELECT set_config('lock_timeout', :t, true)"),
-                        {"t": f"{int(self._lock_timeout_ms)}ms"},
-                    )
+                tenancy.begin(session, tenant_id, lock_timeout_ms=self._lock_timeout_ms)
                 yield session
         except OrchestratorError:
             raise
@@ -410,7 +407,7 @@ class ScanTaskService:
                 f"max_attempts must be an integer between 1 and {MAX_ATTEMPTS_LIMIT}"
             )
         clean = validate_parameters(kind, parameters)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             scan = self._scan(session, scan_id, tenant_id)
             task = self._insert_task(
                 session,
@@ -490,7 +487,7 @@ class ScanTaskService:
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
         actor = _require_actor(actor)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             return self._assign_in(session, task_id, tenant_id, agent_id, actor)
 
     def _assign_in(
@@ -527,7 +524,7 @@ class ScanTaskService:
         task_id = _require_uuid("task_id", task_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         actor = _require_actor(actor)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             task = self._locked_task(session, task_id, tenant_id)
             return self._apply(session, task, TaskEvent.CANCEL, actor)
 
@@ -539,7 +536,7 @@ class ScanTaskService:
         scan_id = _require_uuid("scan_id", scan_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         actor = _require_actor(actor)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             if repo.get_scan(session, scan_id, tenant_id) is None:
                 raise ScanNotFoundError(f"Scan {scan_id} not found")
             return self._cancel_open_in(session, scan_id, tenant_id, actor)
@@ -567,7 +564,7 @@ class ScanTaskService:
         actor = _require_actor(actor)
         if retry_at is not None and (not isinstance(retry_at, datetime) or retry_at.tzinfo is None):
             raise InvalidTaskConfigurationError("retry_at must be a timezone-aware datetime")
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             task = self._locked_task(session, task_id, tenant_id)
             return self._retry_in(session, task, tenant_id, actor, retry_at)
 
@@ -636,7 +633,7 @@ class ScanTaskService:
         task_id = _require_uuid("task_id", task_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             return self._claim_in(session, task_id, tenant_id, agent_id)
 
     def _claim_in(
@@ -689,7 +686,7 @@ class ScanTaskService:
         types = _task_types(task_types)
         if scan_id is not None:
             scan_id = _require_uuid("scan_id", scan_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             return self._claim_next_in(session, tenant_id, agent_id, types, scan_id)
 
     def _claim_next_in(
@@ -721,7 +718,7 @@ class ScanTaskService:
         task_id = _require_uuid("task_id", task_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             return self._start_in(session, task_id, tenant_id, agent_id)
 
     def _start_in(
@@ -758,7 +755,7 @@ class ScanTaskService:
         task_id = _require_uuid("task_id", task_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             return self._complete_in(session, task_id, tenant_id, agent_id)
 
     def _complete_in(
@@ -803,7 +800,7 @@ class ScanTaskService:
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
         failure, failure_code = _failure(category, failure_code)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             return self._fail_in(session, task_id, tenant_id, agent_id, failure, failure_code)
 
     def _fail_in(
@@ -841,7 +838,7 @@ class ScanTaskService:
         task_id = _require_uuid("task_id", task_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             return self._release_in(session, task_id, tenant_id, agent_id)
 
     def _release_in(
@@ -873,7 +870,7 @@ class ScanTaskService:
         tenant_id = _require_uuid("tenant_id", tenant_id)
         agent_id = _require_agent_id(agent_id)
         length = self._lease if duration is None else check_lease_duration(duration)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             return self._extend_lease_in(session, task_id, tenant_id, agent_id, length)
 
     def _extend_lease_in(
@@ -918,7 +915,7 @@ class ScanTaskService:
     def get_task(self, task_id: uuid.UUID, *, tenant_id: uuid.UUID) -> TaskView:
         task_id = _require_uuid("task_id", task_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             task = repo.get_task(session, task_id, tenant_id)
             if task is None:
                 raise TaskNotFoundError(f"Task {task_id} not found")
@@ -934,7 +931,7 @@ class ScanTaskService:
         """Tasks of a scan, highest priority first."""
         scan_id = _require_uuid("scan_id", scan_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             if repo.get_scan(session, scan_id, tenant_id) is None:
                 raise ScanNotFoundError(f"Scan {scan_id} not found")
             return [
@@ -970,7 +967,7 @@ class ScanTaskService:
                 "statuses or task_types contains an unknown value"
             ) from None
         limit, offset = check_page(limit, offset)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             if repo.get_scan(session, scan_id, tenant_id) is None:
                 raise ScanNotFoundError(f"Scan {scan_id} not found")
             rows, total = repo.page_for_scan(

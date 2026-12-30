@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 from backend.orchestrator.errors import OrchestratorError
 from backend.orchestrator.task_service import ScanTaskService
+from backend.store import tenancy
 from backend.store.models import AuditLog, DataSource, SourceEnvironment, Tenant
 
 PILOT_SOURCE_TYPES: Final = ("mysql", "postgresql")
@@ -138,7 +139,7 @@ class ProvisioningService:
         """``tenant_id`` lets the id match the tenant claim of the identity provider."""
         name = _label("tenant", name)
         new_id = _uuid(tenant_id, "tenant") if tenant_id is not None else uuid.uuid4()
-        with self._transaction() as session:
+        with self._transaction(new_id) as session:
             self._record(
                 session,
                 Tenant(id=new_id, name=name),
@@ -154,9 +155,8 @@ class ProvisioningService:
         return TenantInfo(new_id, name)
 
     def list_tenants(self) -> list[TenantInfo]:
-        with self._transaction() as session:
-            rows = session.execute(select(Tenant.id, Tenant.name).order_by(Tenant.name))
-            return [TenantInfo(r[0], r[1]) for r in rows]
+        with self._transaction(None) as session:
+            return [TenantInfo(*row) for row in tenancy.tenant_directory(session)]
 
     # ------------------------------------------------------------------ sources
 
@@ -186,7 +186,7 @@ class ProvisioningService:
             raise ProvisioningError("invalid_region", "The region must be letters, digits or '-'")
         vault_ref = _vault_ref(vault_ref)
         source_id = uuid.uuid4()
-        with self._transaction() as session:
+        with self._transaction(tenant) as session:
             self._record(
                 session,
                 DataSource(
@@ -217,7 +217,7 @@ class ProvisioningService:
     def list_sources(self, tenant_id: str | uuid.UUID) -> list[SourceInfo]:
         """The tenant's sources. A vault reference is reported as set or not, never shown."""
         tenant = _uuid(tenant_id, "tenant")
-        with self._transaction() as session:
+        with self._transaction(tenant) as session:
             if session.get(Tenant, tenant) is None:
                 raise ProvisioningError("tenant_not_found", "Tenant not found")
             rows = session.scalars(

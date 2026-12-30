@@ -2,7 +2,7 @@ import uuid
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from backend.store.base import Base, CreatedAtMixin, UUIDPrimaryKeyMixin
@@ -23,6 +23,13 @@ class Scan(UUIDPrimaryKeyMixin, CreatedAtMixin, Base):
             name="completed_after_started",
         ),
         Index("ix_scans_source_id_created_at", "source_id", "created_at"),
+        # One pending or running scan per source (Day 25).
+        Index(
+            "uq_scans_source_id_open",
+            "source_id",
+            unique=True,
+            postgresql_where=text("status IN ('pending', 'running')"),
+        ),
     )
 
     tenant_id: Mapped[uuid.UUID] = mapped_column(

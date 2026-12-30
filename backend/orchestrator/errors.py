@@ -50,6 +50,12 @@ class InvalidStateTransitionError(OrchestratorError):
         self.target = target
 
 
+class SourceBusyError(OrchestratorError):
+    """The data source already has a pending or running scan (Day 25)."""
+
+    code = "source_scan_in_progress"
+
+
 class ScanAlreadyRunningError(InvalidStateTransitionError):
     code = "scan_already_running"
 

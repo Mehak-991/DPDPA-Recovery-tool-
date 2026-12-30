@@ -31,8 +31,8 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from backend.orchestrator.errors import (
@@ -41,11 +41,13 @@ from backend.orchestrator.errors import (
     OrchestratorError,
     ScanNotFoundError,
     ScanPersistenceError,
+    SourceBusyError,
     TenantSourceMismatchError,
 )
 from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, Page, check_page
 from backend.orchestrator.progress import InMemoryProgressStore, ScanProgress
 from backend.orchestrator.state_machine import INITIAL_STATE, ScanEvent, plan_transition
+from backend.store import tenancy
 from backend.store.models import AuditLog, DataSource, Scan, ScanStatus, Tenant
 from backend.store.models.enums import FailureCategory  # re-exported (moved from here)
 
@@ -62,6 +64,7 @@ AUDIT_ACTIONS: Final[dict[ScanEvent | str, str]] = {
     ScanEvent.CANCEL: "scan.cancelled",
 }
 DEFAULT_LOCK_TIMEOUT_MS: Final = 5000
+_ONE_OPEN_SCAN: Final = "uq_scans_source_id_open"
 
 _ACTOR_RE: Final = re.compile(r"[A-Za-z0-9_.:@+-]{1,255}", re.ASCII)
 _DETAIL_CODE_RE: Final = re.compile(r"[A-Za-z0-9_.:-]{1,64}", re.ASCII)
@@ -126,15 +129,12 @@ class ScanLifecycleService:
     # ------------------------------------------------------------------ plumbing
 
     @contextmanager
-    def _transaction(self) -> Iterator[Session]:
+    def _transaction(self, tenant_id: uuid.UUID | None) -> Iterator[Session]:
+        """One transaction that sees only ``tenant_id``'s rows (``None``: no rows)."""
         session = self._session_factory()
         try:
             with session.begin():
-                if session.get_bind().dialect.name == "postgresql":
-                    session.execute(
-                        text("SELECT set_config('lock_timeout', :t, true)"),
-                        {"t": f"{int(self._lock_timeout_ms)}ms"},
-                    )
+                tenancy.begin(session, tenant_id, lock_timeout_ms=self._lock_timeout_ms)
                 yield session
         except OrchestratorError:
             raise  # domain error: the transaction was rolled back
@@ -234,12 +234,14 @@ class ScanLifecycleService:
         Raises:
             InvalidScanConfigurationError: unknown tenant or source, unsupported source
                 type, invalid actor.
-            TenantSourceMismatchError: the source belongs to another tenant.
+            TenantSourceMismatchError: the source belongs to another tenant. With
+                row-level security such a source is not visible at all, so it is unknown.
+            SourceBusyError: the source already has a pending or running scan.
         """
         tenant_id = _require_uuid("tenant_id", tenant_id)
         source_id = _require_uuid("source_id", source_id)
         actor = _require_actor(actor)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             scan = self._create_in(session, tenant_id=tenant_id, source_id=source_id, actor=actor)
             return self._view(session, scan)
 
@@ -277,7 +279,15 @@ class ScanLifecycleService:
         source_type = self._require_source(session, tenant_id, source_id)
         scan = Scan(id=uuid.uuid4(), tenant_id=tenant_id, source_id=source_id, status=INITIAL_STATE)
         session.add(scan)
-        session.flush()
+        try:
+            session.flush()
+        except IntegrityError as exc:  # the index decides, also when two requests race
+            diag = getattr(exc.orig, "diag", None)
+            if getattr(diag, "constraint_name", None) == _ONE_OPEN_SCAN:
+                raise SourceBusyError(
+                    "This data source already has a pending or running scan"
+                ) from None
+            raise
         session.refresh(scan)  # server-side created_at
         self._audit(
             session,
@@ -349,7 +359,7 @@ class ScanLifecycleService:
         scan_id = _require_uuid("scan_id", scan_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         actor = _require_actor(actor)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             scan = self._load(session, scan_id, tenant_id, lock=True)
             changed = self._apply_transition(
                 session,
@@ -450,7 +460,7 @@ class ScanLifecycleService:
             conditions.append(Scan.status.in_(wanted))
         if source_id is not None:
             conditions.append(Scan.source_id == source_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             total = session.scalar(select(func.count()).select_from(Scan).where(*conditions))
             scans = session.scalars(
                 select(Scan)
@@ -470,6 +480,6 @@ class ScanLifecycleService:
         """Current status and safe metadata (and latest progress, if a store is set)."""
         scan_id = _require_uuid("scan_id", scan_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             scan = self._load(session, scan_id, tenant_id, lock=False)
             return self._view(session, scan, changed=False)

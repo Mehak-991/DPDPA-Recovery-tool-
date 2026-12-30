@@ -16,6 +16,7 @@ import pytest
 from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from sqlalchemy import create_engine
 
 from agent.classifier.validators import luhn_check_digit, verhoeff_check_digit
 from agent.connectors.contract import AssetKind, AssetRef
@@ -308,11 +309,6 @@ def test_inventory_reprs_hide_names() -> None:
 # --------------------------------------------------------------------------- discovery handler
 
 
-class FakeEngine:
-    def dispose(self) -> None:
-        return None
-
-
 class FakeConnector:
     source_type = "postgresql"
     names: tuple[tuple[str, str], ...] = ()
@@ -353,7 +349,7 @@ def discover(
         Materials(),  # type: ignore[arg-type]
         connectors=connectors,
         state_dir=state,
-        engine_factory=lambda _m: FakeEngine(),  # type: ignore[arg-type,return-value]
+        engine_factory=lambda _m: create_engine("sqlite://"),  # never connected
         **kwargs,
     )
     registry = TaskHandlerRegistry()

@@ -111,13 +111,14 @@ def discard_staged(
     session.execute(stmt.execution_options(synchronize_session=False))
 
 
-def discard_abandoned(session: Session) -> int:
-    """Delete staged rows that can never be accepted: their task is no longer running, or
-    runs a later attempt. Returns the number of rows."""
+def discard_abandoned(session: Session, tenant_id: uuid.UUID) -> int:
+    """Delete the tenant's staged rows that can never be accepted: their task is no longer
+    running, or runs a later attempt. Returns the number of rows."""
     result: Any = session.execute(
         delete(DiscoveryStaging)
         .where(
             DiscoveryStaging.task_id == ScanTask.id,
+            ScanTask.tenant_id == tenant_id,
             or_(
                 ScanTask.status != TaskStatus.RUNNING,
                 ScanTask.attempt_count != DiscoveryStaging.attempt,

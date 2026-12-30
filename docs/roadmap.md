@@ -141,9 +141,19 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
 
   Still pending:
   * S3 inventories and saving S3 snapshots after ingestion;
-  * views, columns, sizes and row counts;
+  * columns, sizes and row counts;
   * TLS for scanned MySQL sources; agent-to-source binding;
   * personal-data findings, classification and reports.
+* **Developer Guide alignment (Day 25, done; not applied to a real server).**
+  * Separate database logins, an audit log the services cannot rewrite, and row-level security
+    ([database.md](database.md#database-logins-day-25)). Migrations `a7d35c90e814` and
+    `c2f8416be05d`; `roles.sql` is run by an administrator.
+  * One open scan per source.
+  * The agent refuses source accounts that can write, limits its queries per second and lists
+    views ([connector-architecture.md](connector-architecture.md)).
+  * CI for every push (`.github/workflows/ci.yml`).
+
+  Still pending: auditing of sensitive reads, such as a rights search, when they are built.
 * **Production hardening (Day 19, done; not deployed to production).** Fixes from the
   2026-12-26 audit ([production-configuration.md](production-configuration.md)):
   * unsafe production settings are refused at start-up;
@@ -153,8 +163,7 @@ is untested) and GSTIN (current, legacy 25/28, bad checksum, bad state code).
   * `LOG_LEVEL` and `LOG_FORMAT` apply to the API;
   * no API docs in production; `python -m backend.api` runs the server.
 
-  No migration. Still pending from the audit: database roles that protect `audit_log`,
-  rate limits, agent-to-source binding, TLS for scanned MySQL sources, and secret files or a
+  No migration. Still pending from the audit: API rate limits, agent-to-source binding, TLS for scanned MySQL sources, and secret files or a
   vault. (Size limits, provisioning and table ingestion came with Day 20.)
 * **Maintenance scheduler (Day 16, done).**
   * `python -m backend.agent_gateway.maintenance --loop` runs health evaluation and

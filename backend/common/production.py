@@ -78,17 +78,17 @@ def _is_local(url: URL) -> bool:
     return not url.host and isinstance(socket_or_host, str) and socket_or_host.startswith("/")
 
 
-def _database_problem(database_url: str) -> str | None:
+def _database_problem(name: str, database_url: str) -> str | None:
     try:
         url = make_url(database_url)
     except (ArgumentError, ValueError):
-        return "DATABASE_URL is not a valid database URL"
+        return f"{name} is not a valid database URL"
     if url.get_backend_name() != "postgresql":
-        return "DATABASE_URL must be a PostgreSQL URL"
+        return f"{name} must be a PostgreSQL URL"
     if _is_local(url) or url.query.get("sslmode") in TLS_SSLMODES:
         return None
     return (
-        "DATABASE_URL must set sslmode=verify-full (or verify-ca, require): "
+        f"{name} must set sslmode=verify-full (or verify-ca, require): "
         "TLS is required for a database on another host"
     )
 
@@ -122,6 +122,11 @@ def unsafe_settings(settings: "Settings") -> list[str]:
                 "AGENT_MTLS_TRUSTED_PROXIES", settings.agent_mtls_trusted_proxies, widest=MIN_PREFIX
             )
         )
-        if settings.database_url:
-            problems.append(_database_problem(settings.database_url))
+        for name, url in (
+            ("DATABASE_URL", settings.database_url),
+            ("OPS_DATABASE_URL", settings.ops_database_url),
+            ("MIGRATION_DATABASE_URL", settings.migration_database_url),
+        ):
+            if url:
+                problems.append(_database_problem(name, url))
     return [problem for problem in problems if problem is not None]

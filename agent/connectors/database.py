@@ -11,6 +11,10 @@ transaction setup** (``_begin_read_only``: a ``READ ONLY`` transaction with a st
 timeout) and are always rolled back. They issue only catalog ``SELECT`` / ``SHOW``
 statements through SQLAlchemy's inspector.
 
+Two protections of the client's database (Day 25): an account that could change data is
+refused before anything else is read (:mod:`agent.connectors.account`), and callers limit
+the query rate by attaching a :class:`~agent.connectors.throttle.QueryThrottle` to the engine.
+
 Not supported (no existing implementation; declared in ``capabilities``): streaming,
 incremental change detection and security posture.
 
@@ -23,13 +27,14 @@ import re
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Final
 
-from sqlalchemy import Connection, Engine, text
+from sqlalchemy import Connection, Engine, Inspector, text
 from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 from sqlalchemy.types import Integer
 
+from agent.connectors import account
 from agent.connectors.contract import (
     AssetKind,
     AssetRef,
@@ -71,6 +76,9 @@ from agent.extractor.sampler import (
 )
 
 logger = logging.getLogger(__name__)
+
+WRITE_ACCESS: Final = "write_access"
+"""``cause_code`` of the error for an account that is not read-only."""
 
 DATABASE_CAPABILITIES = ConnectorCapabilities.of(
     Capability.TEST_CONNECTION,
@@ -148,6 +156,7 @@ _CONNECTION_MESSAGES: dict[ConnectionState, str] = {
     ConnectionState.ACCESS_DENIED: "Database user lacks the required read permission",
     ConnectionState.NOT_FOUND: "Database does not exist or is not visible",
     ConnectionState.UNREACHABLE: "Database could not be reached (network or timeout)",
+    ConnectionState.WRITE_ACCESS: "Database user can change data; use a read-only user",
     ConnectionState.ERROR: "Database check failed",
 }
 
@@ -195,6 +204,10 @@ def _dbapi_category(exc: DBAPIError, dialect: str) -> tuple[ErrorCategory | None
     return None, None
 
 
+_DATABASE_KINDS: Final = frozenset({AssetKind.TABLE, AssetKind.VIEW})
+_VIEW_NOTE: Final = "views are not sampled: their rows belong to other tables"
+
+
 class DatabaseConnector(BaseConnector):
     """Shared adapter logic. Subclasses pick the sampler and the source type."""
 
@@ -208,6 +221,7 @@ class DatabaseConnector(BaseConnector):
             )
         self.config = config
         self._engine = engine
+        self._account_checked = False
         try:
             self._sampler = self._build_sampler(engine, config)
         except (SamplingError, ValueError) as exc:
@@ -218,6 +232,9 @@ class DatabaseConnector(BaseConnector):
             ) from None
 
     def _build_sampler(self, engine: Engine, config: DatabaseConnectorConfig) -> TableSampler:
+        raise NotImplementedError  # pragma: no cover - subclasses implement
+
+    def _account_can_write(self, conn: Connection) -> bool:
         raise NotImplementedError  # pragma: no cover - subclasses implement
 
     def __repr__(self) -> str:  # never show the engine (URL contains the user/host)
@@ -268,16 +285,28 @@ class DatabaseConnector(BaseConnector):
 
     @contextmanager
     def _read_only(self) -> Iterator[Connection]:
-        """Catalog access inside the sampler's read-only transaction; always rolled back."""
+        """Catalog access inside the sampler's read-only transaction; always rolled back.
+
+        The first use checks the account, so no operation can skip the check."""
         with self._engine.connect() as conn:
             try:
                 self._sampler._begin_read_only(conn)
+                if not self._account_checked:
+                    if self._account_can_write(conn):
+                        raise make_error(
+                            ErrorCategory.AUTHORIZATION,
+                            f"{self.source_type} account can change data; "
+                            "a read-only account is required",
+                            source_type=self.source_type,
+                            cause_code=WRITE_ACCESS,
+                        )
+                    self._account_checked = True
                 yield conn
             finally:
                 _safe_rollback(conn)
 
     def _locate(self, asset: AssetRef) -> tuple[str | None, str]:
-        if asset.source_type != self.source_type or asset.kind is not AssetKind.TABLE:
+        if asset.source_type != self.source_type or asset.kind not in _DATABASE_KINDS:
             raise ConnectorConfigurationError(
                 f"asset {asset.asset_id} does not belong to this {self.source_type} connector",
                 source_type=self.source_type,
@@ -287,11 +316,11 @@ class DatabaseConnector(BaseConnector):
             return schema, table
         return asset.container, asset.name
 
-    def _asset(self, schema: str | None, table: str) -> AssetRef:
+    def _asset(self, schema: str | None, table: str, kind: AssetKind = AssetKind.TABLE) -> AssetRef:
         return AssetRef(
             source_type=self.source_type,
             asset_id=f"{schema}.{table}" if schema else table,
-            kind=AssetKind.TABLE,
+            kind=kind,
             name=table,
             container=schema,
             native=(schema, table),
@@ -305,9 +334,11 @@ class DatabaseConnector(BaseConnector):
             with self._read_only() as conn:
                 conn.execute(text("SELECT 1")).scalar_one()
                 version = conn.dialect.server_version_info
-        except (SQLAlchemyError, SamplingError) as exc:
+        except (SQLAlchemyError, SamplingError, ConnectorError) as exc:
             error = self._translate(exc, ErrorCategory.CONNECTION)
             state = _STATE_FOR_CATEGORY.get(error.category, ConnectionState.ERROR)
+            if error.cause_code == WRITE_ACCESS:
+                state = ConnectionState.WRITE_ACCESS
             logger.info("%s connection test failed: %s", self.source_type, error.category.value)
             return ConnectionCheck(self.source_type, False, state, _CONNECTION_MESSAGES[state])
         details: dict[str, str] = {"dialect": self._sampler.dialect}
@@ -322,22 +353,29 @@ class DatabaseConnector(BaseConnector):
         )
 
     def list_assets(self, *, limit: int | None = None) -> list[AssetRef]:
-        """Tables in the configured schemas (views are not listed: they cannot be
-        sampled with TABLESAMPLE or primary-key ranges)."""
+        """Tables, views and materialised views in the configured schemas, by name.
+        Views have their own kind, so that they are not counted as data of their own."""
         assets: list[AssetRef] = []
         try:
             with self._read_only() as conn:
                 insp = sa_inspect(conn)
                 schemas = self.config.schemas or (insp.default_schema_name,)
                 for schema in schemas:
-                    for table in sorted(insp.get_table_names(schema=schema)):
+                    kinds = dict.fromkeys(self._view_names(insp, schema), AssetKind.VIEW)
+                    kinds.update(
+                        dict.fromkeys(insp.get_table_names(schema=schema), AssetKind.TABLE)
+                    )
+                    for name in sorted(kinds):
                         if limit is not None and len(assets) >= limit:
                             return assets
-                        assets.append(self._asset(schema, table))
+                        assets.append(self._asset(schema, name, kinds[name]))
         except (SQLAlchemyError, SamplingError) as exc:
             raise self._translate(exc, ErrorCategory.ASSET_DISCOVERY) from None
-        logger.info("Discovered %d %s table(s)", len(assets), self.source_type)
+        logger.info("Discovered %d %s table(s) and view(s)", len(assets), self.source_type)
         return assets
+
+    def _view_names(self, insp: Inspector, schema: str | None) -> list[str]:
+        return insp.get_view_names(schema=schema)
 
     def get_schema(self, asset: AssetRef) -> AssetSchema:
         schema, table = self._locate(asset)
@@ -363,7 +401,11 @@ class DatabaseConnector(BaseConnector):
             )
             for c in columns
         )
-        sampleable, notes = self._sampleability(columns, pk)
+        sampleable, notes = (
+            (False, (_VIEW_NOTE,))
+            if asset.kind is AssetKind.VIEW
+            else self._sampleability(columns, pk)
+        )
         return AssetSchema(asset=asset, fields=fields, sampleable=sampleable, notes=notes)
 
     def _sampleability(
@@ -373,7 +415,16 @@ class DatabaseConnector(BaseConnector):
 
     def sample(self, asset: AssetRef, *, columns: Iterable[str] | None = None) -> SampleBatch:
         schema, table = self._locate(asset)
+        if asset.kind is AssetKind.VIEW:
+            raise make_error(
+                ErrorCategory.UNSUPPORTED_OPERATION,
+                f"{self.source_type} {_VIEW_NOTE}",
+                source_type=self.source_type,
+            )
         try:
+            if not self._account_checked:
+                with self._read_only():
+                    pass
             result = self._sampler.sample(
                 table, schema=schema, columns=list(columns) if columns is not None else None
             )
@@ -421,6 +472,15 @@ class PostgresConnector(DatabaseConnector):
             seed=config.seed,
         )
 
+    def _account_can_write(self, conn: Connection) -> bool:
+        return account.postgres_can_write(conn)
+
+    def _view_names(self, insp: Inspector, schema: str | None) -> list[str]:
+        return [
+            *insp.get_view_names(schema=schema),
+            *insp.get_materialized_view_names(schema=schema),
+        ]
+
 
 class MySQLConnector(DatabaseConnector):
     source_type: ClassVar[str] = "mysql"
@@ -433,6 +493,9 @@ class MySQLConnector(DatabaseConnector):
             statement_timeout_ms=config.statement_timeout_ms,
             chunks=config.chunks,
         )
+
+    def _account_can_write(self, conn: Connection) -> bool:
+        return account.mysql_can_write(conn)
 
     def _sampleability(
         self, columns: list[Any], pk: tuple[str, ...]

@@ -128,6 +128,7 @@ def run_scheduler(
                 engine(),
                 timeout_seconds=settings.maintenance_startup_timeout_seconds,
                 sleep=sleep,
+                restricted_login=settings.is_production,
             )
 
     try:
@@ -185,11 +186,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _health(settings, args.max_age)
     from backend.store.database import (  # needs DATABASE_URL
         DatabaseNotConfiguredError,
-        get_session_factory,
+        get_ops_session_factory,
     )
 
     try:
-        session_factory = get_session_factory()
+        session_factory = get_ops_session_factory()
     except DatabaseNotConfiguredError:
         print("configuration error: DATABASE_URL is not set")
         return EXIT_CONFIG

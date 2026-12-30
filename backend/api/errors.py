@@ -49,6 +49,7 @@ from backend.orchestrator.errors import (
     OrchestratorError,
     ScanNotFoundError,
     ScanPersistenceError,
+    SourceBusyError,
     TaskNotFoundError,
     TenantSourceMismatchError,
 )
@@ -120,6 +121,7 @@ _DOMAIN_STATUS: Final[tuple[tuple[type[OrchestratorError], int], ...]] = (
     (ScanNotFoundError, status.HTTP_404_NOT_FOUND),
     (TaskNotFoundError, status.HTTP_404_NOT_FOUND),
     (InvalidStateTransitionError, status.HTTP_409_CONFLICT),
+    (SourceBusyError, status.HTTP_409_CONFLICT),
     (InvalidTaskTransitionError, status.HTTP_409_CONFLICT),
     (InvalidScanConfigurationError, status.HTTP_400_BAD_REQUEST),
     (InvalidTaskConfigurationError, status.HTTP_400_BAD_REQUEST),

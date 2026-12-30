@@ -58,25 +58,58 @@ The `AuditLog` model is designed for **append-only** use:
 - `tenant_id` uses `ON DELETE RESTRICT`, so deleting a tenant can never silently
   remove its audit history.
 
-**This does not make the audit log tamper-proof.** The ORM guard only covers
-application code that goes through the ORM. It does not stop raw SQL, other database
-clients, migrations, or a privileged database user.
+The ORM guard only covers application code that goes through the ORM. Raw SQL and other
+clients are stopped by the [database logins](#database-logins-day-25): the API and the
+scheduler may only add to and read `audit_log`.
 
-**Production requirement:** database permissions must prohibit modification:
+**This does not make the audit log tamper-proof.** Its owner (`dpdpa_owner`) and a superuser
+can still change it. Stronger guarantees (write-once external log shipping, hash chaining) can
+be added later.
 
-```sql
--- audit_log is owned by a dedicated migration/owner role, not the application role.
-REVOKE UPDATE, DELETE, TRUNCATE ON audit_log FROM app_role;
-GRANT  INSERT, SELECT          ON audit_log TO   app_role;
-```
+## Database logins (Day 25)
 
-The application must connect with a role that has only `INSERT` and `SELECT` on
-`audit_log`. Stronger guarantees (for example a trigger that rejects
-UPDATE/DELETE, write-once external log shipping, or hash chaining) can be added later.
+[`infrastructure/database/roles.sql`](../infrastructure/database/roles.sql) separates three
+logins, so that no running service owns a table:
 
-The API's role also needs `SELECT` on `alembic_version`, which `/ready` reads. With
-`APP_ENV=production`, connections to another host must use TLS
+| Login | Used by | Setting | Rights |
+| ----- | ------- | ------- | ------ |
+| `dpdpa_owner` | Alembic only | `MIGRATION_DATABASE_URL` | owns the tables |
+| `dpdpa_app` | the API | `DATABASE_URL` | one tenant at a time; `audit_log`: add and read |
+| `dpdpa_ops` | maintenance scheduler, `python -m backend.admin` | `OPS_DATABASE_URL` | one tenant at a time; may list the tenants; `audit_log`: add and read |
+
+Without the two extra settings everything uses `DATABASE_URL`, as before.
+
+1. Run `alembic upgrade head`.
+2. Run the script as a PostgreSQL superuser, connected to the Core's database, in psql or
+   pgAdmin. It changes no rows and can be repeated. Repeat it after a migration that adds a
+   table.
+3. Give each login a password. The script sets none, so that none is saved in a file.
+4. Change the settings and restart the services.
+
+With `APP_ENV=production` the API and the scheduler refuse to work with a login that owns
+tables or can rewrite the audit log: `/ready` reports `"database": "unsafe_login"`, and the
+scheduler does not start. The local Docker setup uses one superuser (`app`) and has none of this
+protection.
+
+With `APP_ENV=production`, connections to another host must use TLS
 ([production-configuration.md](production-configuration.md)).
 
-The local Docker setup uses a single superuser role (`app`) for convenience. It does
-**not** apply these restrictions.
+## Row-level security (Day 25)
+
+Every query already filters by tenant. Row-level security is a second barrier in PostgreSQL
+itself: a query that forgets the filter returns nothing instead of another tenant's rows.
+
+* Each transaction names its tenant in the setting `app.tenant_id`
+  (`backend/store/tenancy.py`). It ends with the transaction, so a pooled connection cannot
+  carry it over. The policy `tenant_isolation` on every tenant table compares against it. No
+  tenant set means no rows.
+* Two functions answer the questions that come before a tenant is known, and nothing else:
+  * `agent_tenant(fingerprint)`: the tenant of one agent certificate, for agent login. Only
+    `dpdpa_app` may call it.
+  * `tenant_directory()`: the list of tenant ids, so that the scheduler can work through the
+    tenants one by one. Only `dpdpa_ops` may call it.
+* The tables' owner is exempt. **The policies therefore only protect once the services use
+  `dpdpa_app` and `dpdpa_ops`.**
+
+**Limit:** the application names the tenant. This protects against mistakes in queries, not
+against an attacker who controls the API process.

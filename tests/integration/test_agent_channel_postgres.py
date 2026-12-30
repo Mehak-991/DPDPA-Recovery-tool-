@@ -36,7 +36,12 @@ from backend.api.auth import TokenVerifier, get_session_factory_provider, get_to
 from backend.api.main import create_app
 from backend.common.config import Settings
 from backend.orchestrator import ScanTaskCoordinator
-from backend.orchestrator.errors import TaskNotFoundError, TaskRetryLimitReachedError
+from backend.orchestrator.coordinator import CoordinatedScanView
+from backend.orchestrator.errors import (
+    SourceBusyError,
+    TaskNotFoundError,
+    TaskRetryLimitReachedError,
+)
 from backend.orchestrator.task_service import ScanTaskService
 from backend.store.database import get_session_factory
 from backend.store.models import Agent, AuditLog, DataSource, ScanTask, Tenant
@@ -145,10 +150,29 @@ class Org:
                 )
         return view.agent_id, cert
 
+    def extra_source(self) -> uuid.UUID:
+        with self.factory.begin() as s:
+            source = DataSource(
+                id=uuid.uuid4(),
+                tenant_id=self.tenant_id,
+                name=f"extra-{uuid.uuid4().hex[:8]}",
+                type="postgresql",
+            )
+            s.add(source)
+        return source.id
+
     def scan(self, *, start: bool = True) -> uuid.UUID:
-        result = self.coord.create_scan(
-            tenant_id=self.tenant_id, source_id=self.source_id, actor="user:ops"
-        )
+        """A scan of ``source_id``, or of a new source while that one has an open scan."""
+
+        def create(source_id: uuid.UUID) -> CoordinatedScanView:
+            return self.coord.create_scan(
+                tenant_id=self.tenant_id, source_id=source_id, actor="user:ops"
+            )
+
+        try:
+            result = create(self.source_id)
+        except SourceBusyError:
+            result = create(self.extra_source())
         scan_id = result.scan.scan_id
         if start:
             self.coord.start_scan(scan_id, tenant_id=self.tenant_id, actor="user:ops")

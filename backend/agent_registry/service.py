@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -46,6 +46,7 @@ from backend.agent_registry.errors import (
 from backend.agent_registry.state_machine import INITIAL_STATE, AgentEvent, plan_agent_transition
 from backend.orchestrator.pagination import DEFAULT_PAGE_SIZE, Page, check_page
 from backend.orchestrator.service import _ACTOR_RE, DEFAULT_LOCK_TIMEOUT_MS
+from backend.store import tenancy
 from backend.store.models import (
     Agent,
     AgentOperationalStatus,
@@ -175,15 +176,12 @@ class AgentRegistryService:
     # ------------------------------------------------------------------ plumbing
 
     @contextmanager
-    def _transaction(self) -> Iterator[Session]:
+    def _transaction(self, tenant_id: uuid.UUID | None) -> Iterator[Session]:
+        """One transaction that sees only ``tenant_id``'s rows (``None``: no rows)."""
         session = self._session_factory()
         try:
             with session.begin():
-                if session.get_bind().dialect.name == "postgresql":
-                    session.execute(
-                        text("SELECT set_config('lock_timeout', :t, true)"),
-                        {"t": f"{int(self._lock_timeout_ms)}ms"},
-                    )
+                tenancy.begin(session, tenant_id, lock_timeout_ms=self._lock_timeout_ms)
                 yield session
         except AgentRegistryError:
             raise  # domain error: the transaction was rolled back
@@ -257,7 +255,7 @@ class AgentRegistryService:
         description = _require_description(description)
         now = self._now()
         identity = parse_agent_certificate(certificate_pem, now=now)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             if session.get(Tenant, tenant_id) is None:
                 raise InvalidAgentInputError(f"Tenant {tenant_id} not found")
             taken = session.scalar(
@@ -313,7 +311,7 @@ class AgentRegistryService:
     def get_agent(self, agent_id: uuid.UUID, *, tenant_id: uuid.UUID) -> AgentView:
         agent_id = _require_uuid("agent_id", agent_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             agent = session.scalars(
                 select(Agent).where(Agent.id == agent_id, Agent.tenant_id == tenant_id)
             ).one_or_none()
@@ -351,7 +349,7 @@ class AgentRegistryService:
             conditions.append(Agent.registration_status.in_(reg))
         if ops is not None:
             conditions.append(Agent.operational_status.in_(ops))
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             total = session.scalar(select(func.count()).select_from(Agent).where(*conditions))
             rows = session.scalars(
                 select(Agent)
@@ -379,7 +377,7 @@ class AgentRegistryService:
         agent_id = _require_uuid("agent_id", agent_id)
         tenant_id = _require_uuid("tenant_id", tenant_id)
         actor = _require_actor(actor)
-        with self._transaction() as session:
+        with self._transaction(tenant_id) as session:
             agent = self._locked(session, agent_id, tenant_id)
             transition = plan_agent_transition(
                 (agent.registration_status, agent.operational_status), event

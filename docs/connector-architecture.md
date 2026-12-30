@@ -130,15 +130,28 @@ MySQL). The config holds no credentials and no URL; the engine is passed in expl
   sampler's own read-only transaction setup** (`_begin_read_only`: PostgreSQL
   `postgresql_readonly` plus statement timeout; MySQL `START TRANSACTION READ ONLY`).
   They are always rolled back and issue only catalog `SELECT` / `SHOW` statements.
-* **Views are not listed**, because they cannot be sampled with `TABLESAMPLE` or
-  primary-key ranges.
+* **Read-only account required (Day 25).** The first use of a connector checks what the
+  account may do (`account.py`). If it can change data, `test_connection` reports `write_access`
+  and every other operation fails with `authorization` / `write_access`:
+  * PostgreSQL: superuser, `CREATEROLE`, `pg_write_server_files`,
+    `pg_execute_server_program`, or any right to insert, update, delete or truncate on
+    any table or view, also through `PUBLIC`, a single column or a role it can switch to.
+    `pg_read_all_data` is fine.
+  * MySQL: any privilege beyond `SELECT`, `SHOW VIEW`, `REFERENCES` and a few that only show
+    information. Rights of roles count even when the role is not active.
+  * Not checked: a right to create new objects in PostgreSQL, and functions that write with
+    their owner's rights.
+* **Query rate limit (Day 25).** `QueryThrottle` (`throttle.py`) is attached to the engine by the
+  caller. The agent keeps one per source.
+* **Views and materialised views are listed as `view`** (Day 25), so they are not counted as
+  tables. They have a schema but are not sampled: their rows belong to other tables.
 * **MySQL `sampleable`:** `get_schema` flags a table as not sampleable, with a reason,
   when it lacks a single-column integer primary key.
 * **`complete` flag:** `True` for empty tables and for MySQL/PostgreSQL "full" reads
   below the cap. `None` for probabilistic or range samples.
 * **MySQL read-only caveat:** a `READ ONLY` transaction blocks data changes (error 1792)
   but not DDL, because MySQL implicitly commits before DDL. The adapters never issue
-  DDL, and the database account should be read-only (`SELECT`, `SHOW VIEW` only).
+  DDL, and the database account must be read-only (`SELECT`, `SHOW VIEW` only).
 
 ## S3 adapter (`s3_adapter.py`)
 
@@ -223,7 +236,7 @@ Secret safety:
 ## Security requirements (unchanged from Days 3–6, now uniform)
 
 * **Read-only everywhere:**
-  * databases: read-only transactions, plus a read-only account;
+  * databases: read-only transactions, plus a read-only account (checked);
   * S3: the operation allow-list, plus a read-only IAM policy.
 * **Bounded reads:** 1,000 rows; the S3 byte cap.
 * **Raw values stay in memory** and are excluded from `repr()`. They never reach logs,
@@ -236,7 +249,7 @@ Secret safety:
 
 * **No database streaming, incremental detection or posture.** These were not
   implemented before Day 7 and are not invented here; the capability flags say so.
-* **Views are not discovered or sampled.**
+* **Views are listed but not sampled.**
 * **Schema types are dialect type names** (`TEXT`, `VARCHAR(100)`, …), not a unified
   type system.
 * **libpq message classification is English-only**; other locales report connection

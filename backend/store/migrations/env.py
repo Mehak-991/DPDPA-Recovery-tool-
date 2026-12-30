@@ -20,8 +20,13 @@ target_metadata = Base.metadata
 
 def get_url() -> str:
     # An explicit URL (e.g. set programmatically by the integration tests) wins;
-    # otherwise use DATABASE_URL from the environment / .env.
-    url = config.attributes.get("database_url") or get_settings().database_url
+    # otherwise use the table owner's login, or DATABASE_URL where one login does it all.
+    settings = get_settings()
+    url = (
+        config.attributes.get("database_url")
+        or settings.migration_database_url
+        or settings.database_url
+    )
     if not url:
         raise RuntimeError("DATABASE_URL is not set. Copy .env.example to .env and configure it.")
     return str(url)

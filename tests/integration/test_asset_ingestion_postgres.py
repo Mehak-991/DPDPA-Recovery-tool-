@@ -494,10 +494,13 @@ def test_discovery_limited_to_schemas_marks_nothing_missing(
     assert scan_row(factory, scan_id).status is ScanStatus.RUNNING  # its other task is open
 
 
-def test_older_overlapping_scan_does_not_overwrite_newer_results(
+def test_older_overlapping_discovery_does_not_overwrite_newer_results(
     proxy: TestClient, factory: Factory, org: Org
 ) -> None:
-    older, newer = begin(proxy, org), begin(proxy, org)
+    # Two scans of one source cannot overlap (Day 25); two discoveries of one scan can.
+    scan_id = org.scan()
+    org.task(scan_id, task_type="discover_assets")
+    older, newer = claim(proxy, org.agent()), claim(proxy, org.agent())
     older.send("a.old", "a.both")
     newer.raw(
         {"attempt": 1, "assets": [
@@ -510,7 +513,7 @@ def test_older_overlapping_scan_does_not_overwrite_newer_results(
     rows = assets(factory, org.source_id)
     assert set(rows) == {"a.old", "a.both", "a.new"}
     assert rows["a.both"].size_bytes == 999 and rows["a.both"].last_scan_id == newer.scan_id
-    assert rows["a.new"].missing_since is None  # the older scan could not know it
+    assert rows["a.new"].missing_since is None  # the older discovery could not know it
 
 
 @pytest.mark.parametrize("_round", range(3))

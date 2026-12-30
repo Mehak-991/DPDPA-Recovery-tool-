@@ -61,6 +61,8 @@ class ConnectionState(StrEnum):
     ACCESS_DENIED = "access_denied"
     NOT_FOUND = "not_found"
     UNREACHABLE = "unreachable"
+    WRITE_ACCESS = "write_access"
+    """The account could change data, so it is refused (databases, Day 25)."""
     ERROR = "error"
 
 
@@ -78,12 +80,14 @@ class ConnectionCheck:
 
 class AssetKind(StrEnum):
     TABLE = "table"
+    VIEW = "view"
+    """A view or materialised view: listed, but its rows belong to other tables."""
     OBJECT = "object"
 
 
 @dataclass(frozen=True, slots=True)
 class AssetRef:
-    """One discoverable asset (table, object)."""
+    """One discoverable asset (table, view, object)."""
 
     source_type: str
     asset_id: str

@@ -47,6 +47,7 @@ from backend.agent_registry.errors import (
     AgentAuthFailure,
     AgentPersistenceError,
 )
+from backend.store import tenancy
 from backend.store.models import Agent, AgentOperationalStatus, AgentRegistrationStatus
 
 DEFAULT_LAST_SEEN_INTERVAL: Final = timedelta(seconds=60)
@@ -123,6 +124,12 @@ class AgentAuthenticator:
         session = self._session_factory()
         try:
             with session.begin():
+                # The tenant is not known yet: a database function names it, and nothing
+                # else. All checks below then run inside that tenant.
+                tenant_id = tenancy.tenant_of_certificate(session, identity.fingerprint_sha256)
+                if tenant_id is None:
+                    raise AgentAuthenticationError(AgentAuthFailure.UNKNOWN_AGENT)
+                tenancy.begin(session, tenant_id)
                 agent = session.scalars(
                     select(Agent).where(
                         Agent.cert_fingerprint_sha256 == identity.fingerprint_sha256

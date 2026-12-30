@@ -36,7 +36,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
-from typing import Any, Final
+from typing import Final
 
 from sqlalchemy import exists, select
 from sqlalchemy.orm import Session
@@ -45,7 +45,7 @@ from backend.orchestrator import task_repository as repo
 from backend.orchestrator.service import DEFAULT_LOCK_TIMEOUT_MS, ScanLifecycleService
 from backend.orchestrator.state_machine import ScanEvent
 from backend.orchestrator.task_service import ScanTaskService
-from backend.store import asset_repository
+from backend.store import asset_repository, tenancy
 from backend.store.models import (
     FailureCategory,
     Scan,
@@ -198,16 +198,36 @@ class ScanSettlementService:
     def settle(
         self, *, tenant_id: uuid.UUID | None = None, limit: int = DEFAULT_SETTLEMENT_LIMIT
     ) -> SettlementResult:
-        """Settle up to ``limit`` scans, one transaction per scan, then delete staged
-        results nobody can complete any more."""
+        """Settle up to ``limit`` scans of every tenant (or of one), one tenant at a time
+        and one transaction per scan, then delete staged results nobody can complete."""
+        results: list[SettlementResult] = []
+
+        def work(tenant: uuid.UUID) -> None:
+            seen = sum(r.settled + r.skipped + r.failed for r in results)
+            results.append(self._settle_tenant(tenant, limit - seen))
+
+        tenancy.for_each_tenant(
+            tenancy.tenant_ids(self.scans._transaction) if tenant_id is None else [tenant_id],
+            work,
+        )
+        outcomes: Counter[str] = Counter()
+        for result in results:
+            outcomes.update(result.outcomes)
+        return SettlementResult(
+            outcomes=dict(outcomes),
+            skipped=sum(r.skipped for r in results),
+            failed=sum(r.failed for r in results),
+        )
+
+    def _settle_tenant(self, tenant_id: uuid.UUID, limit: int) -> SettlementResult:
         outcomes: Counter[str] = Counter()
         skipped = failed = 0
-        with self.scans._transaction() as session:
+        with self.scans._transaction(tenant_id) as session:
             candidates = self._candidates(session, tenant_id, limit)
-        for scan_id, tenant in candidates:
+        for scan_id in candidates:
             try:
-                with self.scans._transaction() as session:
-                    outcome = self._settle_one(session, scan_id, tenant)
+                with self.scans._transaction(tenant_id) as session:
+                    outcome = self._settle_one(session, scan_id, tenant_id)
             except Exception as exc:
                 failed += 1
                 logger.warning(
@@ -218,18 +238,19 @@ class ScanSettlementService:
                 skipped += 1
             else:
                 outcomes[outcome.value] += 1
-        with self.scans._transaction() as session:
-            asset_repository.discard_abandoned(session)
+        with self.scans._transaction(tenant_id) as session:
+            asset_repository.discard_abandoned(session, tenant_id)
         return SettlementResult(outcomes=dict(outcomes), skipped=skipped, failed=failed)
 
     @staticmethod
-    def _candidates(
-        session: Session, tenant_id: uuid.UUID | None, limit: int
-    ) -> list[tuple[uuid.UUID, uuid.UUID]]:
+    def _candidates(session: Session, tenant_id: uuid.UUID, limit: int) -> list[uuid.UUID]:
+        if limit <= 0:
+            return []
         of_scan = ScanTask.scan_id == Scan.id
-        stmt: Any = (
-            select(Scan.id, Scan.tenant_id)
+        stmt = (
+            select(Scan.id)
             .where(
+                Scan.tenant_id == tenant_id,
                 Scan.status == ScanStatus.RUNNING,
                 exists().where(of_scan),
                 ~exists().where(of_scan, ScanTask.status.in_(repo.OPEN_TASK_STATES)),
@@ -237,9 +258,7 @@ class ScanSettlementService:
             .order_by(Scan.started_at, Scan.id)
             .limit(limit)
         )
-        if tenant_id is not None:
-            stmt = stmt.where(Scan.tenant_id == tenant_id)
-        return [(row[0], row[1]) for row in session.execute(stmt)]
+        return list(session.scalars(stmt))
 
     def _settle_one(
         self, session: Session, scan_id: uuid.UUID, tenant_id: uuid.UUID

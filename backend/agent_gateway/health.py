@@ -32,6 +32,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.agent_registry.service import AgentRegistryService
+from backend.store import tenancy
 from backend.store.models import (
     Agent,
     AgentHealth,
@@ -148,7 +149,7 @@ class AgentHealthService:
 
     def __init__(
         self,
-        transaction: Callable[[], AbstractContextManager[Session]],
+        transaction: Callable[[uuid.UUID | None], AbstractContextManager[Session]],
         *,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         thresholds: HealthThresholds | None = None,
@@ -162,7 +163,7 @@ class AgentHealthService:
         return now if now.tzinfo else now.replace(tzinfo=UTC)
 
     def evaluate(self, *, tenant_id: uuid.UUID | None = None) -> HealthPassResult:
-        """One pass over the agents (optionally one tenant).
+        """One pass over the agents of every tenant (or of one), one tenant at a time.
 
         Reads without locks first, so unchanged agents cost no write and no lock. Each
         agent whose state changed is then locked ``FOR UPDATE SKIP LOCKED`` (an agent
@@ -170,17 +171,28 @@ class AgentHealthService:
         re-assessed under the lock, and updated with its audit event in one transaction.
         """
         now = self._now()
-        with self._transaction() as session:
-            query = select(
-                Agent.id,
-                Agent.registration_status,
-                Agent.operational_status,
-                Agent.last_seen_at,
-                Agent.health_status,
-            )
-            if tenant_id is not None:
-                query = query.where(Agent.tenant_id == tenant_id)
-            rows = session.execute(query).all()
+        results: list[HealthPassResult] = []
+        tenancy.for_each_tenant(
+            tenancy.tenant_ids(self._transaction) if tenant_id is None else [tenant_id],
+            lambda tenant: results.append(self._evaluate_tenant(tenant, now)),
+        )
+        return HealthPassResult(
+            evaluated=sum(r.evaluated for r in results),
+            changed=sum(r.changed for r in results),
+            skipped_locked=sum(r.skipped_locked for r in results),
+        )
+
+    def _evaluate_tenant(self, tenant_id: uuid.UUID, now: datetime) -> HealthPassResult:
+        with self._transaction(tenant_id) as session:
+            rows = session.execute(
+                select(
+                    Agent.id,
+                    Agent.registration_status,
+                    Agent.operational_status,
+                    Agent.last_seen_at,
+                    Agent.health_status,
+                ).where(Agent.tenant_id == tenant_id)
+            ).all()
         candidates = [
             row.id
             for row in rows
@@ -195,9 +207,11 @@ class AgentHealthService:
         ]
         changed = skipped = 0
         for agent_id in candidates:
-            with self._transaction() as session:
+            with self._transaction(tenant_id) as session:
                 agent = session.scalars(
-                    select(Agent).where(Agent.id == agent_id).with_for_update(skip_locked=True)
+                    select(Agent)
+                    .where(Agent.id == agent_id, Agent.tenant_id == tenant_id)
+                    .with_for_update(skip_locked=True)
                 ).one_or_none()
                 if agent is None:  # locked by another writer, or deleted
                     skipped += 1

@@ -51,6 +51,7 @@ from backend.orchestrator import task_repository as repo
 from backend.orchestrator.service import DEFAULT_LOCK_TIMEOUT_MS
 from backend.orchestrator.task_service import ScanTaskService
 from backend.orchestrator.task_state_machine import TaskEvent
+from backend.store import tenancy
 from backend.store.models import (
     Agent,
     AgentOperationalStatus,
@@ -147,9 +148,10 @@ class LeaseRecoveryService:
         limit: int = DEFAULT_BATCH_LIMIT,
         exclude: Collection[uuid.UUID] = (),
     ) -> RecoveryResult:
-        """Recover up to ``limit`` tasks (optionally of one tenant), one transaction per
-        task, so one failure never undoes another task's recovery. Tasks in ``exclude``
-        are not considered (for example ones that already failed in this pass)."""
+        """Recover up to ``limit`` tasks of every tenant (or of one), one tenant at a time
+        and one transaction per task, so one failure never undoes another task's recovery.
+        Tasks in ``exclude`` are not considered (for example ones that already failed in
+        this pass)."""
         if (
             isinstance(limit, bool)
             or not isinstance(limit, int)
@@ -161,10 +163,31 @@ class LeaseRecoveryService:
         recovered: list[RecoveredTask] = []
         passed: set[uuid.UUID] = set(exclude)
         failures: list[uuid.UUID] = []
+        tenancy.for_each_tenant(
+            tenancy.tenant_ids(self.tasks._transaction) if tenant_id is None else [tenant_id],
+            lambda tenant: self._recover_tenant(tenant, limit, recovered, passed, failures),
+        )
+        return RecoveryResult(
+            recovered=tuple(recovered),
+            skipped=len(passed) - len(failures) - len(set(exclude)),
+            failed=len(failures),
+            failed_task_ids=tuple(failures),
+        )
+
+    def _recover_tenant(
+        self,
+        tenant_id: uuid.UUID,
+        limit: int,
+        recovered: list[RecoveredTask],
+        passed: set[uuid.UUID],
+        failures: list[uuid.UUID],
+    ) -> None:
+        """Recover one tenant's tasks until ``recovered`` holds ``limit`` entries. The
+        collections are shared by all tenants of the pass."""
         while len(recovered) < limit:
             candidate: uuid.UUID | None = None
             try:
-                with self.tasks._transaction() as session:
+                with self.tasks._transaction(tenant_id) as session:
                     task = self._next_candidate(session, self._now(), tenant_id, passed)
                     if task is None:
                         break
@@ -187,18 +210,12 @@ class LeaseRecoveryService:
                 passed.add(candidate)
             else:
                 recovered.append(result)
-        return RecoveryResult(
-            recovered=tuple(recovered),
-            skipped=len(passed) - len(failures) - len(set(exclude)),
-            failed=len(failures),
-            failed_task_ids=tuple(failures),
-        )
 
     @staticmethod
     def _next_candidate(
         session: Session,
         now: datetime,
-        tenant_id: uuid.UUID | None,
+        tenant_id: uuid.UUID,
         passed: set[uuid.UUID],
     ) -> ScanTask | None:
         holder = and_(
@@ -209,6 +226,7 @@ class LeaseRecoveryService:
             select(ScanTask)
             .outerjoin(Agent, holder)
             .where(
+                ScanTask.tenant_id == tenant_id,
                 ScanTask.status.in_((TaskStatus.CLAIMED, TaskStatus.RUNNING)),
                 or_(
                     ScanTask.lease_expires_at <= now,
@@ -221,8 +239,6 @@ class LeaseRecoveryService:
             .limit(1)
             .with_for_update(skip_locked=True, of=ScanTask)
         )
-        if tenant_id is not None:
-            stmt = stmt.where(ScanTask.tenant_id == tenant_id)
         if passed:
             stmt = stmt.where(ScanTask.id.notin_(passed))
         return session.scalars(stmt).one_or_none()

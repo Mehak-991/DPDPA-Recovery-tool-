@@ -21,7 +21,7 @@ from typing import Final, Literal
 from sqlalchemy import Engine, text
 from sqlalchemy.exc import ProgrammingError, SQLAlchemyError
 
-from backend.agent_gateway.preflight import expected_heads
+from backend.agent_gateway.preflight import expected_heads, login_is_restricted
 from backend.common.config import get_settings
 from backend.store.database import DatabaseNotConfiguredError, build_probe_engine
 
@@ -32,17 +32,19 @@ PROBE_TTL_SECONDS: Final = 2.0
 
 @dataclass(frozen=True, slots=True)
 class DatabaseStatus:
-    database: Literal["ok", "unavailable"]
+    database: Literal["ok", "unavailable", "unsafe_login"]
+    """``unsafe_login`` (production only): the login owns the tables or can rewrite the
+    audit log, so the database's own protections do not apply to it (Day 25)."""
     schema: Literal["ok", "outdated", "unknown"]
     """``outdated``: not at this code's Alembic revision (older, newer or unreadable)."""
 
     @property
     def reachable(self) -> bool:
-        return self.database == "ok"
+        return self.database != "unavailable"
 
     @property
     def ready(self) -> bool:
-        return self.reachable and self.schema == "ok"
+        return self.database == "ok" and self.schema == "ok"
 
 
 UNAVAILABLE: Final = DatabaseStatus("unavailable", "unknown")
@@ -56,7 +58,9 @@ class DatabaseProbe:
         heads: Callable[[], frozenset[str]] = expected_heads,
         ttl_seconds: float = PROBE_TTL_SECONDS,
         monotonic: Callable[[], float] = time.monotonic,
+        restricted_login: bool = False,
     ) -> None:
+        self._restricted_login = restricted_login
         self._engine_factory = engine_factory
         self._heads = heads
         self._ttl = ttl_seconds
@@ -101,9 +105,14 @@ class DatabaseProbe:
                     current = frozenset(rows.scalars())
                 except ProgrammingError as exc:  # no such table, or no SELECT privilege
                     return DatabaseStatus("ok", "outdated"), type(exc.orig).__name__
+                schema: Literal["ok", "outdated"] = (
+                    "ok" if current == self._expected else "outdated"
+                )
+                if self._restricted_login and schema == "ok" and not login_is_restricted(conn):
+                    return DatabaseStatus("unsafe_login", schema), None
         except (SQLAlchemyError, DatabaseNotConfiguredError) as exc:
             return UNAVAILABLE, type(exc).__name__
-        return DatabaseStatus("ok", "ok" if current == self._expected else "outdated"), None
+        return DatabaseStatus("ok", schema), None
 
     @staticmethod
     def _log(status: DatabaseStatus, cause: str | None) -> None:
@@ -116,4 +125,7 @@ class DatabaseProbe:
 
 @lru_cache
 def get_database_probe() -> DatabaseProbe:
-    return DatabaseProbe(lambda: build_probe_engine(get_settings()))
+    return DatabaseProbe(
+        lambda: build_probe_engine(get_settings()),
+        restricted_login=get_settings().is_production,
+    )

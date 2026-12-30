@@ -47,7 +47,7 @@ def assign_task_to_agent(
     if not isinstance(tenant_id, uuid.UUID):
         raise InvalidTaskConfigurationError("tenant_id must be a UUID")
     actor = _require_actor(actor)
-    with tasks._transaction() as session:
+    with tasks._transaction(tenant_id) as session:
         # Task first: another tenant's task is a 404, exactly as before (no probing of
         # agents through tasks the caller cannot see).
         if repo.get_task(session, task_id, tenant_id) is None:

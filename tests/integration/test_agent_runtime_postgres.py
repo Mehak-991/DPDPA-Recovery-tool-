@@ -41,9 +41,10 @@ from agent.runtime import (
 from agent.runtime.handlers import TaskContext, TaskOutcome
 from agent.runtime.transport import HttpResponse
 from backend.agent_gateway import LeaseRecoveryService
-from backend.store.models import AuditLog, DataSource, ScanTask
+from backend.store.models import AuditLog, DataSource, FailureCategory, ScanTask
 from backend.store.models.enums import TaskStatus
 from tests.agent_certs import TestCert
+from tests.integration.conftest import grant_read
 from tests.integration.test_agent_channel_postgres import (  # noqa: F401 - fixtures used by name
     PROXY,
     SENTINEL,
@@ -185,6 +186,7 @@ def database_source(url: URL, kind: str, schemas: list[str]) -> dict[str, Any]:
         "username": url.username,
         "password_env": PASSWORD_ENV,
         "schemas": schemas,
+        "max_queries_per_second": 100,
     }
 
 
@@ -210,12 +212,13 @@ def synthetic_schema(engine: Engine) -> Iterator[str]:
 
 @pytest.fixture
 def pg_materials(
-    tmp_path: Path, test_db_url: URL, org: Org, synthetic_schema: str
+    tmp_path: Path, engine: Engine, source_db_url: URL, org: Org, synthetic_schema: str
 ) -> LocalSourceMaterialProvider:
-    sources = {org.source_id: database_source(test_db_url, "postgresql", [synthetic_schema])}
+    grant_read(engine, synthetic_schema, source_db_url)
+    sources = {org.source_id: database_source(source_db_url, "postgresql", [synthetic_schema])}
     return LocalSourceMaterialProvider(
         write_sources(tmp_path / "sources.json", sources),
-        env={PASSWORD_ENV: test_db_url.password or ""},
+        env={PASSWORD_ENV: source_db_url.password or ""},
     )
 
 
@@ -328,9 +331,33 @@ def test_wrong_source_password_fails_closed_without_leaking_it(
     assert "authentication" in stored or "connection" in stored
 
 
+def test_account_with_write_access_is_refused(
+    app: Any, factory: sessionmaker[Session], org: Org, tmp_path: Path, test_db_url: URL,
+    synthetic_schema: str,
+) -> None:  # fmt: skip
+    """The owner of the source's tables could change them, so nothing is discovered."""
+    _, cert = org.agent()
+    task_id = scan_task_id(factory, org.scan())
+    materials = LocalSourceMaterialProvider(
+        write_sources(
+            tmp_path / "sources.json",
+            {org.source_id: database_source(test_db_url, "postgresql", [synthetic_schema])},
+        ),
+        env={PASSWORD_ENV: test_db_url.password or ""},
+    )
+    agent = Agent(app, cert, registry(DiscoverAssetsHandler(materials)))
+
+    assert agent.runtime.run_forever(max_tasks=1) is RunResult.FAILED
+    row = task_row(factory, task_id)
+    assert row.status is TaskStatus.FAILED  # not retried: only an administrator can fix it
+    assert row.failure_category is FailureCategory.AUTHORIZATION
+    assert "write_access" in audit_text(factory, org.tenant_id)
+
+
 def test_mysql_discovery_through_the_runtime(
-    app: Any, factory: sessionmaker[Session], org: Org, tmp_path: Path, mysql_url: URL
-) -> None:
+    app: Any, factory: sessionmaker[Session], org: Org, tmp_path: Path, mysql_url: URL,
+    source_mysql_url: URL,
+) -> None:  # fmt: skip
     table = f"agent_rt_{uuid.uuid4().hex[:8]}"
     mysql = create_engine(mysql_url, connect_args={"connect_timeout": 3})
     with mysql.begin() as conn:
@@ -352,9 +379,9 @@ def test_mysql_discovery_through_the_runtime(
         materials = LocalSourceMaterialProvider(
             write_sources(
                 tmp_path / "sources.json",
-                {source.id: database_source(mysql_url, "mysql", [str(mysql_url.database)])},
+                {source.id: database_source(source_mysql_url, "mysql", [str(mysql_url.database)])},
             ),
-            env={PASSWORD_ENV: mysql_url.password or ""},
+            env={PASSWORD_ENV: source_mysql_url.password or ""},
         )
         _, cert = org.agent()
         agent = Agent(app, cert, registry(DiscoverAssetsHandler(materials)))

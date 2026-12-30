@@ -280,6 +280,18 @@ of `DATABASE_URL`; to use another server, set the environment variable `TEST_DAT
 (it is not read from `.env`). Its login needs `CREATEDB`, but should not be a superuser. The tests drop and recreate this database, so they refuse any
 name that does not end with `_test`.
 
+Tests that run the agent need a second, read-only login (`TEST_SOURCE_DATABASE_URL`), because the
+agent refuses accounts that can write. Tests of row-level security need the logins of
+`infrastructure/database/roles.sql`. **Without them these checks are skipped.** To run everything
+the way CI does, with throwaway Docker containers (bash):
+
+```bash
+bash tests/start_test_databases.sh .env.testdb      # writes the settings (git-ignored)
+set -a; . ./.env.testdb; set +a
+uv run pytest -m integration
+docker rm -f dpdpa-test-postgres dpdpa-test-mysql; rm .env.testdb
+```
+
 MySQL sampler integration tests need the optional MySQL test source (profile
 `test-sources`) and `TEST_MYSQL_URL`; they are skipped otherwise. See
 [docs/sampling-and-detection.md](docs/sampling-and-detection.md#tests).

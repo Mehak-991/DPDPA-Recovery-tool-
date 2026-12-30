@@ -11,6 +11,7 @@ from sqlalchemy import Engine, func, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.orchestrator import (
+    DataSourceNotFoundError,
     InitialTaskSpec,
     InvalidStateTransitionError,
     InvalidTaskTransitionError,
@@ -29,6 +30,11 @@ from tests.integration.test_scan_tasks_lifecycle import run_concurrently
 OPS = "user:ops-admin"
 A1, A2 = "agent-alpha", "agent-beta"
 OPEN = (TaskStatus.PENDING, TaskStatus.CLAIMED, TaskStatus.RUNNING)
+
+
+# With row-level security (Day 25) another tenant's source is not visible, so it is reported
+# as unknown. The mismatch check remains for a login the policies do not apply to.
+FOREIGN_SOURCE = (DataSourceNotFoundError, TenantSourceMismatchError)
 
 
 @pytest.fixture(scope="module")
@@ -154,7 +160,7 @@ def test_tenant_isolation(coord: ScanTaskCoordinator, factory: sessionmaker[Sess
     other_tenant, other_source = new_source(factory)
     scan_id = coord.create_scan(tenant_id=tenant_id, source_id=source_id, actor=OPS).scan.scan_id
 
-    with pytest.raises(TenantSourceMismatchError):
+    with pytest.raises(FOREIGN_SOURCE):
         coord.create_scan(tenant_id=tenant_id, source_id=other_source, actor=OPS)
     for op in (coord.prepare_scan, coord.start_scan, coord.cancel_scan):
         with pytest.raises(ScanNotFoundError):
@@ -173,7 +179,7 @@ def test_scan_whose_source_belongs_to_another_tenant_is_rejected(
     scan_id = coord.scans.create_scan(tenant_id=tenant_id, source_id=source_id, actor=OPS).scan_id
     with factory.begin() as s:  # simulate inconsistent data (no DB constraint prevents it)
         s.get(DataSource, source_id).tenant_id = other_tenant  # type: ignore[union-attr]
-    with pytest.raises(TenantSourceMismatchError):
+    with pytest.raises(FOREIGN_SOURCE):
         coord.prepare_scan(scan_id, tenant_id=tenant_id, actor=OPS)
     assert db_tasks(factory, scan_id) == []
 
@@ -418,15 +424,22 @@ DAY9_SCAN_TASKS_REVISION = "6d821c26bb0a"
 DAY12_AGENTS_REVISION = "82cfbcd04bad"
 DAY14_LEASES_REVISION = "9b6be5e34db2"
 DAY20_INVENTORY_REVISION = "4c1e7a90d2f6"
+DAY25_ISOLATION_REVISION = "a7d35c90e814"
+DAY25_ONE_SCAN_REVISION = "c2f8416be05d"
 
 
 def test_no_new_migration_and_schema_matches() -> None:
     """Day 10 added no migration: the revision after the Day 9 scan_tasks revision is the
     Day 12 agents revision, with nothing in between. Day 14 (task leases and agent
-    health) follows Day 12 directly, and Day 20 (asset inventory) follows Day 14 and is the
-    single head (the model/schema comparison itself is in test_scan_tasks_lifecycle)."""
+    health) follows Day 12 directly, and Day 20 (asset inventory) follows Day 14. Day 25
+    adds two: row-level security, then one open scan per source, the single
+    head (the model/schema comparison itself is in test_scan_tasks_lifecycle)."""
     script = ScriptDirectory.from_config(Config(str(REPO_ROOT / "alembic.ini")))
-    assert script.get_heads() == [DAY20_INVENTORY_REVISION]
+    assert script.get_heads() == [DAY25_ONE_SCAN_REVISION]
+    one_scan = script.get_revision(DAY25_ONE_SCAN_REVISION)
+    assert one_scan is not None and one_scan.down_revision == DAY25_ISOLATION_REVISION
+    isolation = script.get_revision(DAY25_ISOLATION_REVISION)
+    assert isolation is not None and isolation.down_revision == DAY20_INVENTORY_REVISION
     day20 = script.get_revision(DAY20_INVENTORY_REVISION)
     assert day20 is not None and day20.down_revision == DAY14_LEASES_REVISION
     day14 = script.get_revision(DAY14_LEASES_REVISION)

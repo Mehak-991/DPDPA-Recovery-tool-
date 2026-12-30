@@ -145,7 +145,7 @@ def list_assets(
         ),
     ] = None,
 ) -> AssetPage:
-    with ScanTaskService(session_factory)._transaction() as session:
+    with ScanTaskService(session_factory)._transaction(principal.tenant_id) as session:
         if asset_repository.get_source(session, source_id, principal.tenant_id) is None:
             raise ApiError(
                 status.HTTP_404_NOT_FOUND, "data_source_not_found", "Data source not found"

@@ -30,7 +30,8 @@ Sources file format::
           "type": "postgresql", "host": "db.internal", "port": 5432,
           "database": "crm", "username": "dpdpa_reader",
           "password_env": "DPDPA_SRC_CRM_PASSWORD",
-          "schemas": ["public"], "sslmode": "verify-full"
+          "schemas": ["public"], "sslmode": "verify-full",
+          "max_queries_per_second": 5
         },
         "7a1c...": {"type": "s3", "bucket": "acme-exports", "prefix": "hr/",
                     "region": "ap-south-1", "profile": "dpdpa-readonly"}
@@ -48,6 +49,8 @@ from pathlib import Path
 from typing import Any, Final, Protocol
 
 from sqlalchemy.engine import URL
+
+from agent.connectors.throttle import DEFAULT_QUERIES_PER_SECOND, valid_rate
 
 REASONS: Final = (
     "not_configured",
@@ -68,7 +71,17 @@ _SECRET_KEYS: Final = frozenset(
      "aws_access_key_id", "url", "dsn", "connection_string", "session_token"}
 )  # fmt: skip
 _DB_KEYS: Final = frozenset(
-    {"type", "host", "port", "database", "username", "password_env", "schemas", "sslmode"}
+    {
+        "type",
+        "host",
+        "port",
+        "database",
+        "username",
+        "password_env",
+        "schemas",
+        "sslmode",
+        "max_queries_per_second",
+    }
 )
 _S3_KEYS: Final = frozenset({"type", "bucket", "prefix", "region", "profile"})
 
@@ -94,6 +107,7 @@ class DatabaseMaterial:
     schemas: tuple[str, ...] | None = None
     """Local allow-list: discovery never goes beyond these schemas."""
     sslmode: str | None = None
+    max_queries_per_second: float = DEFAULT_QUERIES_PER_SECOND
 
     def url(self) -> URL:
         """SQLAlchemy URL; its ``repr``/``str`` mask the password."""
@@ -195,6 +209,9 @@ class LocalSourceMaterialProvider:
             password=password,
             schemas=tuple(schemas) if schemas else None,
             sslmode=definition.get("sslmode"),
+            max_queries_per_second=definition.get(
+                "max_queries_per_second", DEFAULT_QUERIES_PER_SECOND
+            ),
         )
 
 
@@ -237,6 +254,10 @@ def _check_definition(definition: Any) -> dict[str, Any]:
             raise CredentialUnavailableError("invalid_definition")
         sslmode = definition.get("sslmode")
         if sslmode is not None and sslmode not in _SSLMODES:
+            raise CredentialUnavailableError("invalid_definition")
+        if "max_queries_per_second" in definition and not valid_rate(
+            definition["max_queries_per_second"]
+        ):
             raise CredentialUnavailableError("invalid_definition")
     else:
         raise CredentialUnavailableError("invalid_definition")

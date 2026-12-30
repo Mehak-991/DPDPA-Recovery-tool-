@@ -230,8 +230,13 @@ def test_list_scans_pagination_and_filters(
     client: TestClient, factory: sessionmaker[Session]
 ) -> None:
     org = Org(factory, n_sources=2)
-    ids = [create(client, org, org.source_ids[i % 2])["scan"]["id"] for i in range(5)]
-    coordinator(factory).start_scan(uuid.UUID(ids[0]), tenant_id=org.tenant_id, actor="user:t")
+    ids: list[str] = []
+    for i in range(5):  # a source has one open scan at a time (Day 25)
+        if i >= 2:
+            old = client.post(f"/api/v1/scans/{ids[i - 2]}/cancel", headers=org.headers)
+            assert old.status_code == 200
+        ids.append(create(client, org, org.source_ids[i % 2])["scan"]["id"])
+    coordinator(factory).start_scan(uuid.UUID(ids[4]), tenant_id=org.tenant_id, actor="user:t")
 
     pages = [
         client.get(f"/api/v1/scans?limit=2&offset={o}", headers=org.headers).json()
@@ -247,9 +252,9 @@ def test_list_scans_pagination_and_filters(
     assert [i["id"] for i in again["items"]] == [i["id"] for i in pages[0]["items"]]
 
     running = client.get("/api/v1/scans?status=running", headers=org.headers).json()
-    assert [i["id"] for i in running["items"]] == [ids[0]] and running["total"] == 1
+    assert [i["id"] for i in running["items"]] == [ids[4]] and running["total"] == 1
     both = client.get("/api/v1/scans?status=running&status=pending", headers=org.headers).json()
-    assert both["total"] == 5
+    assert {i["id"] for i in both["items"]} == {ids[3], ids[4]} and both["total"] == 2
     by_source = client.get(
         f"/api/v1/scans?source_id={org.source_ids[1]}", headers=org.headers
     ).json()

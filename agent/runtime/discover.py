@@ -5,7 +5,9 @@ here talks to a database or S3 directly.
 
 * **PostgreSQL / MySQL:** ``list_assets`` inside the connector's read-only transaction
   with its statement timeout, on a short-lived engine (connect timeout, no pool) that
-  is always disposed. Tables only; never row contents.
+  is always disposed. Tables and views; never row contents. An account that could change
+  data is refused (``authorization`` / ``write_access``), and queries are limited per second
+  and source (``max_queries_per_second``, Day 25).
 * **S3:** ``list_assets`` (``ListObjectsV2`` through the read-only client allow-list).
   With ``incremental`` and a configured snapshot store, the listing is compared with
   the stored snapshot to count new, changed and unchanged objects. Discovery only
@@ -18,7 +20,7 @@ here talks to a database or S3 directly.
   container (schema or bucket), size, ETag and last-modified. Never object keys, file
   names, row values, credentials or connection strings.
 * **Sent to the Core (Day 20):** for PostgreSQL and MySQL, an :class:`Inventory` of table
-  names made safe by :mod:`agent.runtime.asset_names`. Everything else stays here, and
+  and view names made safe by :mod:`agent.runtime.asset_names`. Everything else stays here, and
   S3 results are never sent (S3 is not part of the pilot; ``bootstrap.py`` refuses it).
 
 Parameters (validated again here): ``schemas`` (SQL identifiers; must lie within the
@@ -27,6 +29,7 @@ local definition's allow-list when one is set) and ``incremental`` (bool).
 
 import logging
 import re
+import uuid
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import datetime
@@ -44,6 +47,7 @@ from agent.connectors.registry import ConnectorRegistry, build_default_registry
 from agent.connectors.s3 import S3ConnectorConfig
 from agent.connectors.s3.errors import S3ConnectorError
 from agent.connectors.s3.snapshot_store import LocalSnapshotStore
+from agent.connectors.throttle import QueryThrottle
 from agent.runtime.asset_names import AssetNamer
 from agent.runtime.core_client import AssetUpload
 from agent.runtime.credentials import (
@@ -139,6 +143,7 @@ class DiscoverAssetsHandler:
         self._s3_client_factory = s3_client_factory
         self._source_types = frozenset(source_types) if source_types is not None else None
         self._namer = AssetNamer(state_dir)
+        self._throttles: dict[uuid.UUID, QueryThrottle] = {}
 
     def __repr__(self) -> str:
         return "DiscoverAssetsHandler()"
@@ -209,6 +214,14 @@ class DiscoverAssetsHandler:
             )
         return Inventory(tuple(uploads), result.truncated)
 
+    def _throttle(self, source_id: uuid.UUID, queries_per_second: float) -> QueryThrottle:
+        """One throttle per source for the life of the agent, so tasks that follow each
+        other share the limit."""
+        throttle = self._throttles.get(source_id)
+        if throttle is None or throttle.queries_per_second != queries_per_second:
+            throttle = self._throttles[source_id] = QueryThrottle(queries_per_second)
+        return throttle
+
     def _bounded(self, assets: list[AssetRef]) -> tuple[list[AssetRef], bool]:
         truncated = len(assets) > self._max_assets
         return assets[: self._max_assets], truncated
@@ -224,6 +237,7 @@ class DiscoverAssetsHandler:
         config = DatabaseConnectorConfig(schemas=schemas)
         engine = self._engine_factory(material)
         try:
+            self._throttle(context.task.source_id, material.max_queries_per_second).attach(engine)
             connector = self._connectors.create(material.source_type, config, engine=engine)
             context.check()
             assets, truncated = self._bounded(connector.list_assets(limit=self._max_assets + 1))

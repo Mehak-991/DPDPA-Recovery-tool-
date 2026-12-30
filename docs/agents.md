@@ -654,11 +654,19 @@ after the start is confirmed. Values are held in memory only and are excluded fr
   "1f4b2c6d-8e9a-4b3c-9d7e-5a6b7c8d9e0f": {
     "type": "postgresql", "host": "db.internal", "port": 5432, "database": "crm",
     "username": "dpdpa_reader", "password_env": "DPDPA_SRC_CRM_PASSWORD",
-    "schemas": ["public"], "sslmode": "verify-full"},
+    "schemas": ["public"], "sslmode": "verify-full", "max_queries_per_second": 5},
   "7a1c9e2b-3d4f-4a5b-8c6d-0e1f2a3b4c5d": {
     "type": "s3", "bucket": "acme-exports", "prefix": "hr/", "region": "ap-south-1",
     "profile": "dpdpa-readonly"}}}
 ```
+
+Two rules protect the source database (Day 25):
+* **The account must be read-only.** The agent checks it before every discovery. An account that
+  can change data ends the task with `authorization` / `write_access`, and the scan is not
+  retried ([rules](connector-architecture.md)).
+* **`max_queries_per_second`** (optional, 0.1 to 100, default 5) spaces the agent's queries
+  evenly. The limit applies per agent process and source. There is no parallel load to limit: an
+  agent runs one task at a time, and the Core allows one open scan per source.
 
 **Vault contract** (for a future `VaultSourceMaterialProvider`; no vault client is
 included and no vault API is assumed):
@@ -684,6 +692,7 @@ of the Core's `FailureCategory` values; anything else is sent as `internal`. Cod
 | a table name needs an opaque reference, but there is no usable state directory | `configuration` / `state_dir_required`, `state_dir_unusable` |
 | the Core refused the uploaded result | `internal` / `results_rejected` |
 | source material unavailable | `configuration` / `credentials_<reason>` |
+| the source account can change data | `authorization` / `write_access` |
 | schema outside the local allow-list | `authorization` / `schema_not_allowed` |
 | connector error | the connector's category (`connection`, `authentication`, `authorization`, `not_found`, `timeout`, ...) / its cause code |
 | unexpected handler exception | `agent_error` / `handler_error` (only the class name is logged) |
@@ -719,11 +728,11 @@ period; after that it is abandoned and recovery takes it back. For packaged depl
   * Two agents racing for one task.
   * Revocation before and during execution, scan cancellation, lease expiry and
     recovery by another agent, and shutdown.
-  * MySQL discovery when `TEST_MYSQL_URL` is set.
+  * MySQL discovery when `TEST_MYSQL_URL` and `TEST_SOURCE_MYSQL_URL` are set.
 
 ### Runtime limitations
 
-* **Only table lists reach the Core** (Day 20). S3 results stay on the agent.
+* **Only lists of tables and views reach the Core** (Day 20). S3 results stay on the agent.
 * **One task at a time** per runtime process. Run more processes (each with its own
   certificate) for parallelism.
 * **No vault integration.** Only the local sources file and environment secrets exist.
@@ -833,8 +842,9 @@ contains reserved characters.
 
 **systemd**: create a `dpdpa-core` user, install `backend/`, `alembic.ini`,
 `pyproject.toml` and `uv.lock` in `/opt/dpdpa`, run `uv sync --frozen --no-dev`, and put
-`DATABASE_URL` and any `MAINTENANCE_*` settings in `/etc/dpdpa/core.env` (mode 0600).
-Run `alembic upgrade head`, then install and enable
+`OPS_DATABASE_URL` ([database logins](database.md#database-logins-day-25)) and any `MAINTENANCE_*`
+settings in `/etc/dpdpa/core.env` (mode 0600). Run `alembic upgrade head` with
+`MIGRATION_DATABASE_URL`, then install and enable
 `infrastructure/systemd/dpdpa-maintenance-scheduler.service`.
 
 Several scheduler instances (hosts, replicas) may run at once. The advisory lock lets

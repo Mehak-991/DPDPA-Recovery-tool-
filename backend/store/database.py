@@ -69,6 +69,19 @@ def get_session_factory() -> sessionmaker[Session]:
     return sessionmaker(bind=get_engine(), autoflush=False, expire_on_commit=False)
 
 
+@lru_cache
+def _ops_session_factory(database_url: str) -> sessionmaker[Session]:
+    engine = build_engine(get_settings().model_copy(update={"database_url": database_url}))
+    return sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+
+
+def get_ops_session_factory() -> sessionmaker[Session]:
+    """Sessions of the maintenance scheduler and the admin command line: the login in
+    ``OPS_DATABASE_URL``, which may list the tenants, or ``DATABASE_URL`` if it is unset."""
+    url = get_settings().ops_database_url
+    return _ops_session_factory(url) if url else get_session_factory()
+
+
 def get_db() -> Iterator[Session]:
     """FastAPI dependency: yields a session and always closes it.
 

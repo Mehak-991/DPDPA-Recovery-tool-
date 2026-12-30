@@ -44,6 +44,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from backend.api.errors import ApiError
 from backend.common.config import Settings, get_settings
+from backend.store import tenancy
 from backend.store.database import get_session_factory
 from backend.store.models import Tenant
 
@@ -212,6 +213,7 @@ def get_principal(
         )
     principal = verifier.verify(credentials.credentials)
     with session_factory_provider()() as session:
+        tenancy.begin(session, principal.tenant_id)
         if session.get(Tenant, principal.tenant_id) is None:
             raise ApiError(
                 status.HTTP_403_FORBIDDEN,

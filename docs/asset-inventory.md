@@ -1,11 +1,11 @@
 # Asset inventory pilot (Day 20)
 
-The pilot answers one question for PostgreSQL and MySQL sources: **which tables exist, and
+The pilot answers one question for PostgreSQL and MySQL sources: **which tables and views exist, and
 which of them appeared or disappeared since the last scan?** An operator starts a scan, the
-Scanner Agent lists the tables, and the Core stores the list.
+Scanner Agent lists them, and the Core stores the list.
 
 Not part of the pilot: finding or classifying personal data, compliance reports, Amazon S3,
-views, columns and row counts.
+columns and row counts.
 
 Contents: [flow](#flow) · [what the agent sends](#what-the-agent-sends) ·
 [agent endpoints](#agent-endpoints) · [inventory rules](#inventory-rules) ·
@@ -22,14 +22,15 @@ To try it on one computer, step by step: [pilot-local-runbook.md](pilot-local-ru
 2. An operator registers the agent, a second one approves and activates it
    ([agent-registry.md](agent-registry.md)).
 3. An operator creates and starts a scan (`POST /api/v1/scans`, then `/start`).
-4. The agent claims the `discover_assets` task, lists the tables with a read-only account,
+4. The agent claims the `discover_assets` task, lists tables and views with a read-only account,
    uploads them in batches and confirms the complete list.
 5. The Core stores the list, completes the task and closes the scan, in one transaction.
 6. Operators with `assets:read` read the inventory.
 
 ## What the agent sends
 
-For each table: its path (`schema.table`), the kind (`table`) and, if known, its size and
+For each table or view: its path (`schema.table`), the kind (`table`, or `view` for views and
+materialised views, since Day 25) and, if known, its size and
 modification time. Nothing else has a place in the request: unknown fields are rejected.
 
 **Names can contain personal data** (`visits_9876543210`), so the agent checks each part of a
@@ -98,7 +99,8 @@ Assets are stored in `data_assets`, one row per source and path.
 * An asset that a later complete discovery did not list gets `missing_since`. It is never
   deleted, and the mark is removed when the asset comes back.
 * Nothing is marked missing after a truncated, an empty or a schema-limited discovery.
-* When two scans of one source overlap, the one that started later wins.
+* A source has at most one open scan (Day 25). If results of an earlier scan still arrive late,
+  the scan that started later wins.
 
 Each accepted list writes one `inventory.recorded` audit event on the data source, with counts
 only (`assets`, `new`, `missing`), never names.
@@ -189,7 +191,7 @@ four nullable columns on `data_assets` and two on `scan_tasks`.
 
 ## Limitations
 
-* Tables only. For PostgreSQL and MySQL the size and modification time are not collected yet.
+* Tables and views only. For PostgreSQL and MySQL the size and modification time are not collected yet.
 * The agent has a limit of its own, `DPDPA_AGENT_MAX_ASSETS` (default 10,000). A larger source
   is recorded as `truncated`, and nothing is marked missing for it.
 * **One agent per tenant** is recommended. Agents are not bound to sources, so an agent may
