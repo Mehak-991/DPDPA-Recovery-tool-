@@ -36,6 +36,7 @@ from backend.orchestrator import (
 from backend.orchestrator import task_service as task_service_mod
 from backend.store.base import Base
 from backend.store.models import AuditLog, DataSource, ScanTask, Tenant
+from tests.database_guard import drop_test_database
 from tests.integration.conftest import REPO_ROOT
 
 OPS = "user:ops-admin"
@@ -639,11 +640,11 @@ def migration_db(test_db_url: URL) -> Iterator[URL]:
     url = test_db_url.set(database="discovery_migration_test")
     admin = create_engine(test_db_url.set(database="postgres"), isolation_level="AUTOCOMMIT")
     with admin.connect() as c:
-        c.execute(text(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)'))
+        drop_test_database(c, str(url.database))
         c.execute(text(f'CREATE DATABASE "{url.database}"'))
     yield url
     with admin.connect() as c:
-        c.execute(text(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)'))
+        drop_test_database(c, str(url.database))
     admin.dispose()
 
 

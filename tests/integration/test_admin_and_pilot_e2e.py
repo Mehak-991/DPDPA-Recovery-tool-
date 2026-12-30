@@ -26,6 +26,7 @@ from agent.runtime import DiscoverAssetsHandler, LocalSourceMaterialProvider, Ru
 from backend.admin import __main__ as cli
 from backend.orchestrator.settlement import ScanSettlementService
 from backend.store.models import AuditLog, DataSource, Tenant
+from tests.database_guard import drop_test_database
 from tests.integration.conftest import REPO_ROOT
 from tests.integration.test_agent_channel_postgres import (  # noqa: F401 - fixtures by name
     Org,
@@ -193,13 +194,13 @@ def empty_db(test_db_url: URL) -> Iterator[Engine]:
     name = f"{test_db_url.database}_mig"
     admin = create_engine(test_db_url.set(database="postgres"), isolation_level="AUTOCOMMIT")
     with admin.connect() as conn:
-        conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        drop_test_database(conn, name)
         conn.execute(text(f'CREATE DATABASE "{name}"'))
     engine = create_engine(test_db_url.set(database=name))
     yield engine
     engine.dispose()
     with admin.connect() as conn:
-        conn.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+        drop_test_database(conn, name)
     admin.dispose()
 
 

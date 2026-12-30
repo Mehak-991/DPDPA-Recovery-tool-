@@ -408,6 +408,75 @@ def test_missing_assets_are_marked_and_come_back(
     assert {p: a.id for p, a in assets(factory, org.source_id).items()} == first_ids
 
 
+def test_a_removed_table_keeps_its_identity_and_is_listed_only_on_request(
+    proxy: TestClient, public: TestClient, factory: Factory, org: Org, other: Org
+) -> None:
+    """The pilot's sequence: a table appears in the second scan and is gone in the third."""
+
+    def listed(**params: Any) -> dict[str, Any]:
+        response = public.get(
+            f"/api/v1/data-sources/{org.source_id}/assets",
+            params=params,
+            headers=bearer(org.tenant_id, READ),
+        )
+        assert response.status_code == 200
+        return {item["path"]: item for item in response.json()["items"]}
+
+    agent = org.agent()
+    rescan(proxy, other, other.agent(), "a.customers", "a.invoices")  # same names, other tenant
+    rescan(proxy, org, agent, "a.customers", "a.orders")
+    first = listed()
+    rescan(proxy, org, agent, "a.customers", "a.orders", "a.invoices")
+    second = listed()
+    assert set(second) - set(first) == {"a.invoices"}
+    rescan(proxy, org, agent, "a.customers", "a.orders")
+
+    assert set(listed()) == {"a.customers", "a.orders"}
+    third = listed(include_missing=True)
+    assert set(third) == set(second)
+    invoices = third["a.invoices"]
+    assert invoices["missing_since"] is not None
+    assert invoices == {**second["a.invoices"], "missing_since": invoices["missing_since"]}
+    for path in first:
+        assert third[path]["missing_since"] is None
+        for field in ("id", "asset_type", "first_recorded_at"):
+            assert third[path][field] == first[path][field]
+
+    counts = sorted(
+        (e.event_metadata["assets"], e.event_metadata["new"], e.event_metadata["missing"])
+        for e in events(factory, org.tenant_id, "inventory.recorded")
+    )
+    assert counts == [(2, 0, 1), (2, 2, 0), (3, 1, 0)]
+    assert not any(a.missing_since for a in assets(factory, other.source_id).values())
+
+
+@pytest.mark.parametrize("ending", ["failed", "cancelled", "crashed"])
+def test_an_unfinished_scan_changes_nothing_in_the_inventory(
+    proxy: TestClient, factory: Factory, org: Org, ending: str
+) -> None:
+    def inventory() -> dict[str, tuple[Any, ...]]:
+        return {
+            path: (a.id, a.created_at, a.last_seen_at, a.last_scan_id, a.missing_since)
+            for path, a in assets(factory, org.source_id).items()
+        }
+
+    agent = org.agent()
+    rescan(proxy, org, agent, "a.t1", "a.t2")
+    before = inventory()
+    run = begin(proxy, org, agent)
+    assert run.send("a.t1", "a.new").status_code == 200  # a.t2 was not listed (yet)
+    if ending == "failed":
+        assert run.fail("timeout").status_code == 200
+    elif ending == "cancelled":
+        org.coord.cancel_scan(run.scan_id, tenant_id=org.tenant_id, actor="user:ops")
+    else:
+        later = datetime.now(UTC) + timedelta(minutes=30)
+        LeaseRecoveryService(factory, clock=lambda: later).recover(tenant_id=org.tenant_id)
+    ScanSettlementService(factory).settle(tenant_id=org.tenant_id)
+    assert scan_row(factory, run.scan_id).status is not ScanStatus.COMPLETED
+    assert inventory() == before
+
+
 def test_discovery_limited_to_schemas_marks_nothing_missing(
     proxy: TestClient, factory: Factory, org: Org
 ) -> None:

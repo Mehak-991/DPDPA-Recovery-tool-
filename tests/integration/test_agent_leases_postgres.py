@@ -52,6 +52,7 @@ from backend.store.models import (
     TaskType,
 )
 from tests.agent_certs import TestCert
+from tests.database_guard import drop_test_database
 from tests.integration.conftest import REPO_ROOT
 from tests.integration.test_agent_channel_postgres import (  # noqa: F401 - fixtures used by name
     SENTINEL,
@@ -904,11 +905,11 @@ def lease_migration_db(test_db_url: URL) -> Iterator[URL]:
     url = test_db_url.set(database="discovery_lease_migration_test")
     admin = create_engine(test_db_url.set(database="postgres"), isolation_level="AUTOCOMMIT")
     with admin.connect() as c:
-        c.execute(text(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)'))
+        drop_test_database(c, str(url.database))
         c.execute(text(f'CREATE DATABASE "{url.database}"'))
     yield url
     with admin.connect() as c:
-        c.execute(text(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)'))
+        drop_test_database(c, str(url.database))
     admin.dispose()
 
 

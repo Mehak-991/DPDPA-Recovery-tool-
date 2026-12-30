@@ -21,7 +21,11 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from backend.common.config import get_settings
-from tests.database_guard import UnsafeTestDatabaseError, check_test_target
+from tests.database_guard import (
+    UnsafeTestDatabaseError,
+    check_test_target,
+    drop_test_database,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TEST_DB_NAME = "discovery_test"
@@ -61,7 +65,7 @@ def test_db_url() -> URL:
     )
     try:
         with admin.connect() as conn:
-            conn.execute(text(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)'))
+            drop_test_database(conn, str(url.database))
             conn.execute(text(f'CREATE DATABASE "{url.database}"'))
     except OperationalError as exc:
         pytest.skip(f"PostgreSQL not reachable: {exc.orig.__class__.__name__}")

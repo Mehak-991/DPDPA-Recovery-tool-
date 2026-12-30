@@ -6,7 +6,9 @@ databases. So the target must be recognisably a test database, whatever the logi
 
 import re
 
+from sqlalchemy import Connection, text
 from sqlalchemy.engine import URL
+from sqlalchemy.exc import ProgrammingError
 
 # No quotes, spaces or capitals: the name is used in DROP DATABASE.
 _TEST_DATABASE_NAME = re.compile(r"[a-z0-9_]{1,40}_test")
@@ -33,3 +35,20 @@ def check_test_target(target: URL, app_database: str | None) -> URL:
     if "dbname" in target.query or "service" in target.query:
         raise UnsafeTestDatabaseError("TEST_DATABASE_URL must not choose a database in its query")
     return target
+
+
+def drop_test_database(conn: Connection, name: str) -> None:
+    """Drop a throwaway database, ending the tests' own leftover connections.
+
+    ``conn`` is in autocommit mode. ``FORCE`` is refused with SQLSTATE 42501 while an
+    autovacuum worker is in the database, because only a superuser may end that. A plain
+    ``DROP DATABASE`` makes the server stop the worker itself, and is still refused when
+    anybody else is connected.
+    """
+    statement = f'DROP DATABASE IF EXISTS "{name}"'
+    try:
+        conn.execute(text(f"{statement} WITH (FORCE)"))
+    except ProgrammingError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "42501":
+            raise
+        conn.execute(text(statement))

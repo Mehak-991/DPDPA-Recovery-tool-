@@ -51,6 +51,7 @@ from backend.store.models import (
     Tenant,
 )
 from tests.agent_certs import TestCert, make_cert
+from tests.database_guard import drop_test_database
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 ISSUER = "https://idp.example.test/realms/dpdpa"
@@ -766,11 +767,11 @@ def agents_migration_db(test_db_url: URL) -> Iterator[URL]:
     url = test_db_url.set(database="discovery_agents_migration_test")
     admin = create_engine(test_db_url.set(database="postgres"), isolation_level="AUTOCOMMIT")
     with admin.connect() as c:
-        c.execute(text(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)'))
+        drop_test_database(c, str(url.database))
         c.execute(text(f'CREATE DATABASE "{url.database}"'))
     yield url
     with admin.connect() as c:
-        c.execute(text(f'DROP DATABASE IF EXISTS "{url.database}" WITH (FORCE)'))
+        drop_test_database(c, str(url.database))
     admin.dispose()
 
 

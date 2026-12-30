@@ -215,6 +215,7 @@ $env:DPDPA_AGENT_CLIENT_KEY   = "$P\agent.key"
 $env:DPDPA_AGENT_CA_BUNDLE    = "$P\core.crt"
 $env:DPDPA_AGENT_SOURCES_FILE = "$P\sources.json"
 $env:DPDPA_AGENT_STATE_DIR    = "$P\state"
+$env:DPDPA_AGENT_STATUS_FILE  = "$P\agent-status.json"
 
 $secret = Read-Host "Source password" -AsSecureString
 $env:DPDPA_SRC_XXXXXXXX_PASSWORD = [Net.NetworkCredential]::new("", $secret).Password
@@ -224,6 +225,10 @@ $env:DPDPA_SRC_XXXXXXXX_PASSWORD = [Net.NetworkCredential]::new("", $secret).Pas
 
 Exit code 0 is normal, 2 a configuration error (the message names the setting), 3 means the Core
 refused the agent: not registered, not approved or not active.
+
+**Check it** while it runs without `--once`: in another window, set the same
+`DPDPA_AGENT_STATUS_FILE` and run `& $py -m agent.runtime --health-check`. It prints
+`healthy: state running`. After `--once` it reports `unhealthy`, because the agent has stopped.
 
 ### 3g. Check the result (operator window)
 
@@ -249,6 +254,7 @@ $inventory.items | Format-Table path, asset_type, last_seen_at
 | `503` | the settings of step 3c are missing in the API's window |
 | scan stays `pending` | it was not started (3e) |
 | scan stays `running` | the agent has not run, or the scheduler is not running |
+| scan stays `running` after the agent was stopped or lost its connection | normal for some minutes: the task is taken back when its lease ends (5 minutes) and retried 1 minute later. Keep the scheduler and an agent running |
 | `credentials_secret_missing` | the password variable is not set in the agent's window |
 | `credentials_unknown_source` | the source id is not in `sources.json` |
 
