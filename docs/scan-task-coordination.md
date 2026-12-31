@@ -105,14 +105,15 @@ that need no coordination, such as agent claims and queries.
   coordinator keeps that order:
   * **Prepare and start** lock only the scan (`FOR UPDATE`) and insert new rows, so they
     never wait on a task lock.
-  * **Cancel** locks the scan's open tasks first, then the scan, then sweeps again under
-    the scan lock. The sweep catches a task committed in between, and no new task can
-    then be created, because `create_task` needs the scan `FOR SHARE`.
+  * **Cancel** locks the scan's open tasks first, then the scan. If a task was committed in
+    between, it gives up all locks (savepoint) and takes them again, now with that task.
+    Once the scan is locked no task can be created, because `create_task` needs the scan
+    `FOR SHARE`.
   * Tested with concurrent cancels, prepare, agent start, `claim_next_task` and operator
     `create_task`: no deadlocks, lock timeouts or open tasks left.
-  * One theoretical deadlock remains. An agent could lock a task created in the narrow
-    window between the two cancel sweeps and then wait for the scan. PostgreSQL would
-    detect it and abort one transaction cleanly, as a retryable `ScanPersistenceError`.
+  * Until Day 25 cancel locked such a late task after the scan, which could deadlock with
+    another cancel or an agent (the caller got a retryable 503). A test now forces that
+    situation.
 
 ## State validation
 

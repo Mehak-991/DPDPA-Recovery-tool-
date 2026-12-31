@@ -15,6 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from sqlalchemy.orm import sessionmaker
 
 from backend.agent_registry import (
     AgentAuthenticationError,
@@ -245,6 +246,7 @@ def api() -> Iterator[tuple[Any, TestClient]]:
     app.dependency_overrides[get_principal] = lambda: Principal(
         "ops-admin", TENANT, ALL_AGENT_SCOPES
     )
+    app.dependency_overrides[get_session_factory] = lambda: sessionmaker()  # no database
     yield app, TestClient(app, raise_server_exceptions=False)
     app.dependency_overrides.clear()
 

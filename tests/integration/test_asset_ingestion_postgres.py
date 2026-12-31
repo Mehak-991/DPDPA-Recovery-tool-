@@ -297,15 +297,16 @@ def test_expired_lease_and_old_attempts_are_refused(
     run = begin(proxy, org)
     assert error(run.send("a.t1", attempt=2)) == (409, "stale_attempt")
     assert error(run.complete(0, attempt=2)) == (409, "stale_attempt")
+    now = datetime.now(UTC)
     with factory.begin() as s:
         s.execute(
             update(ScanTask)
             .where(ScanTask.id == run.task_id)
             .values(
-                started_at=datetime.now(UTC) - timedelta(minutes=5),
-                claimed_at=datetime.now(UTC) - timedelta(minutes=5),
-                created_at=datetime.now(UTC) - timedelta(minutes=6),
-                lease_expires_at=datetime.now(UTC) - timedelta(seconds=1),
+                started_at=now - timedelta(minutes=5),
+                claimed_at=now - timedelta(minutes=5),
+                created_at=now - timedelta(minutes=6),
+                lease_expires_at=now - timedelta(seconds=1),
             )
         )
     assert error(run.send("a.t1")) == (409, "task_lease_expired")

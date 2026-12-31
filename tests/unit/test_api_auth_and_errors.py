@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
+from sqlalchemy.orm import sessionmaker
 
 from backend.api.auth import (
     Principal,
@@ -207,6 +208,7 @@ def app_client() -> Iterator[tuple[Any, TestClient]]:
         TENANT,
         frozenset({"scans:read", "scans:write", "tasks:read", "tasks:write"}),
     )
+    app.dependency_overrides[get_session_factory] = lambda: sessionmaker()  # no database
     yield app, TestClient(app, raise_server_exceptions=False)
     app.dependency_overrides.clear()
 

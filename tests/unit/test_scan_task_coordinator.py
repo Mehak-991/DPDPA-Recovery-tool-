@@ -99,6 +99,11 @@ class FakeSession:
         self.store.audit.extend({c: getattr(a, c) for c in AUDIT_COLS} for a in self.audit)
         self.store.commits += 1
 
+    def begin_nested(self) -> Any:
+        """Nothing interferes here, so the savepoint is only ever released (retaking the
+        locks is tested against PostgreSQL)."""
+        return SimpleNamespace(commit=lambda: None)
+
     def get_bind(self) -> Any:
         return SimpleNamespace(dialect=SimpleNamespace(name="fake"))
 

@@ -93,6 +93,7 @@ OPEN_TASK_STATES: Final = frozenset({TaskStatus.PENDING, TaskStatus.CLAIMED, Tas
 # Audit metadata (safe enumerated values only) marking coordinated task changes.
 CAUSE_SCAN_PREPARED: Final = "scan_prepared"
 CAUSE_SCAN_CANCELLED: Final = "scan_cancelled"
+MAX_LOCK_ATTEMPTS: Final = 20
 
 
 def missing_initial_tasks(
@@ -301,10 +302,7 @@ class ScanTaskCoordinator:
         tenant_id, actor = self._ids(tenant_id, actor)
         scan_id = _require_uuid("scan_id", scan_id)
         with self.scans._transaction(tenant_id) as session:
-            # Lock order task → scan (same as ScanTaskService), so an agent holding a
-            # task lock while waiting for the scan cannot deadlock with us.
-            repo.lock_open_tasks(session, scan_id, tenant_id)
-            scan = self.scans._load(session, scan_id, tenant_id, lock=True)
+            scan = self._lock_tasks_then_scan(session, scan_id, tenant_id)
             scan_changed = self.scans._apply_transition(session, scan, ScanEvent.CANCEL, actor)
             cancelled = self.tasks._cancel_open_in(
                 session,
@@ -319,6 +317,32 @@ class ScanTaskCoordinator:
                 scan_changed=scan_changed,
                 cancelled=[t.task_id for t in cancelled],
             )
+
+    def _lock_tasks_then_scan(
+        self, session: Session, scan_id: uuid.UUID, tenant_id: uuid.UUID
+    ) -> Scan:
+        """Lock the scan's open tasks and then the scan, and return the scan.
+
+        Lock order task → scan (same as ScanTaskService), so an agent holding a task lock
+        while waiting for the scan cannot deadlock with us. A task may be added before the
+        scan is locked. Locking it afterwards would break that order, so all locks are
+        given up (a savepoint does that) and taken again. Once the scan is locked, no task
+        can be added.
+        """
+        attempt = 1
+        while True:
+            savepoint = session.begin_nested()
+            locked = {t.id for t in repo.lock_open_tasks(session, scan_id, tenant_id)}
+            scan = self.scans._load(session, scan_id, tenant_id, lock=True)
+            open_now = repo.list_for_scan(session, scan_id, tenant_id, repo.OPEN_TASK_STATES)
+            if {t.id for t in open_now} <= locked or attempt == MAX_LOCK_ATTEMPTS:
+                savepoint.commit()  # keeps the locks
+                return scan
+            savepoint.rollback()
+            # Others may change the rows while they are unlocked. The rollback refreshes only
+            # objects changed in the savepoint, so forget what was read.
+            session.expire_all()
+            attempt += 1
 
 
 __all__ = [

@@ -56,6 +56,7 @@ def write_pki(directory: Path, *, not_after: datetime | None = None) -> dict[str
     }
     paths["cert"].write_text(cert.pem)
     paths["key"].write_text(cert.private_key_pem)
+    paths["key"].chmod(0o600)  # the agent refuses a key that others can read
     paths["ca"].write_text(cert.pem)
     return paths
 

@@ -1,5 +1,7 @@
 """Scan-to-task coordination against live PostgreSQL (discovery_test). SYNTHETIC data only."""
 
+import threading
+import time
 import uuid
 from collections.abc import Callable
 from typing import Any
@@ -7,7 +9,7 @@ from typing import Any
 import pytest
 from alembic.config import Config
 from alembic.script import ScriptDirectory
-from sqlalchemy import Engine, func, select, text
+from sqlalchemy import Engine, func, select, text, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.orchestrator import (
@@ -22,6 +24,7 @@ from backend.orchestrator import (
     TaskStatus,
     TaskType,
     TenantSourceMismatchError,
+    task_repository,
 )
 from backend.store.models import AuditLog, DataSource, Scan, ScanStatus, ScanTask, Tenant
 from tests.integration.conftest import REPO_ROOT
@@ -415,6 +418,63 @@ def test_concurrent_cancels_and_agent_activity_leave_no_open_task(
     acts = actions(factory, tenant_id)
     assert acts.count("scan.cancelled") == 1
     assert acts.count("task.cancelled") == sum(t.status is TaskStatus.CANCELLED for t in tasks)
+
+
+def test_task_added_while_a_cancel_takes_its_locks_causes_no_deadlock(
+    coord: ScanTaskCoordinator,
+    factory: sessionmaker[Session],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Another transaction locks the new task first and then waits for a task the cancel
+    holds. The cancel must give its locks up instead of waiting for the new task. What that
+    transaction then changes must be seen: here it starts the scan."""
+    tenant_id, source_id = new_source(factory)
+    created = coord.create_scan(tenant_id=tenant_id, source_id=source_id, actor=OPS)
+    scan_id, first = created.scan.scan_id, created.tasks[0].task_id
+    lock_open_tasks = task_repository.lock_open_tasks
+    waiting = threading.Event()
+    errors: list[Exception] = []
+    others: list[threading.Thread] = []
+
+    def lock_new_then_old(new: uuid.UUID) -> None:
+        try:
+            with factory.begin() as s:
+                pid = s.scalar(text("SELECT pg_backend_pid()"))
+                lock = select(ScanTask.id).with_for_update()
+                s.execute(lock.where(ScanTask.id == new))
+                threading.Thread(target=watch, args=(pid,)).start()
+                s.execute(lock.where(ScanTask.id == first))  # held by the cancel
+                s.execute(update(Scan).where(Scan.id == scan_id).values(status=ScanStatus.RUNNING))
+        except Exception as exc:
+            errors.append(exc)
+
+    def watch(pid: int) -> None:
+        with factory() as s:
+            for _ in range(200):
+                if s.scalar(text("SELECT cardinality(pg_blocking_pids(:p))"), {"p": pid}):
+                    break
+                time.sleep(0.02)
+        waiting.set()
+
+    def lock_then_interfere(*args: Any) -> Any:
+        locked = lock_open_tasks(*args)
+        if not others:
+            new = coord.tasks.create_task(
+                tenant_id=tenant_id, scan_id=scan_id, task_type="sample_data", actor=OPS
+            )
+            others.append(threading.Thread(target=lock_new_then_old, args=(new.task_id,)))
+            others[0].start()
+            assert waiting.wait(10)
+        return locked
+
+    monkeypatch.setattr(task_repository, "lock_open_tasks", lock_then_interfere)
+    result = coord.cancel_scan(scan_id, tenant_id=tenant_id, actor=OPS)
+    others[0].join(10)
+
+    assert errors == [] and result.scan.status is ScanStatus.CANCELLED
+    assert [t.status for t in db_tasks(factory, scan_id)] == [TaskStatus.CANCELLED] * 2
+    (event,) = [e for e in audit_for_tenant(factory, tenant_id) if e.action == "scan.cancelled"]
+    assert event.event_metadata["from_status"] == "running"
 
 
 # --------------------------------------------------------------------------- schema
